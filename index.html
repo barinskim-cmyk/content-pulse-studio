@@ -660,7 +660,7 @@ body.cb-file-drag #cbDropOverlay { display: flex; }
   #cbPrint .cbp-sec { font-size: 11px; font-weight: 700; letter-spacing: 1px; text-transform: uppercase; color: #888; margin: 16px 0 10px; page-break-after: avoid; }
 }
 </style>
-<link rel="stylesheet" href="studio.css?v=0.3.1">
+<link rel="stylesheet" href="studio.css?v=0.4.0">
 </head>
 <body>
 
@@ -970,8 +970,17 @@ window.addEventListener('beforeunload', function (e) {
 
 /* Content Pulse Studio: превью грузятся, только когда видны (loading="lazy") — в съёмке
    тысяча кадров, и все разом страница не тянет; для печати PDF ленивость снимается. */
-function cbImgHtml(photo) {
-  if (photo.dataUrl) return '<img loading="lazy" src="' + photo.dataUrl + '" alt="">';
+/* Studio подставляет выбранную версию без изменения данных исходного кадра. */
+function cbPhotoView(photo) { return photo; }
+function cbAspect(photo) {
+  var v = photo && cbPhotoView(photo);
+  return v && v.w > 0 && v.h > 0 ? v.w / v.h : 0.75;
+}
+function cbImgHtml(photo, style) {
+  var v = cbPhotoView(photo);
+  if (v.dataUrl) return '<img loading="lazy" src="' + cbEsc(v.dataUrl) + '" alt=""'
+    + (photo.fid ? ' data-fid="' + cbEsc(photo.fid) + '"' : '')
+    + (v.turn ? ' data-turn="' + v.turn + '"' : '') + (style ? ' style="' + style + '"' : '') + '>';
   return '<div class="cb-missing-box" title="' + cbEsc(photo.path || photo.name) + '">файл не найден</div>';
 }
 
@@ -1449,7 +1458,7 @@ function cbManualBoxes(layout) {
     var isH = s.orient === 'h';
     if ((isH ? hAuto : vAuto) && s.pid) {
       var ph = cbPhotoById(s.pid);
-      if (ph && ph.w > 0 && ph.h > 0) return ph.w / ph.h;
+      if (ph) return cbAspect(ph);
     }
     return isH ? hAR : vAR;
   }
@@ -1698,6 +1707,7 @@ document.addEventListener('drop', function (e) {
   e.preventDefault();
   dragDepth = 0;
   document.body.classList.remove('cb-file-drag');
+  if (document.querySelector('#stModal.cb-open #stImport')) return;   /* файлы разбирает только окно импорта */
   if (!e.dataTransfer || !e.dataTransfer.files.length) return;
   if (App.trayTab === 'ref') { cbImportFilesEmbedded(e.dataTransfer.files, 'ref'); return; }
   if (typeof stDropFiles === 'function') stDropFiles(e.dataTransfer.files);
@@ -1809,6 +1819,7 @@ function cbSnapshot() {
     cards: JSON.parse(JSON.stringify(App.cards)),
     containers: JSON.parse(JSON.stringify(App.containers)),
     key: JSON.stringify(App.cards) + '|' + JSON.stringify(App.containers) + '|' + App.photos.length + '|' + App.projectName
+      + '|' + App.photos.map(function (p) { return p.turns ? p.id + JSON.stringify(p.turns) : ''; }).join(',')
   };
 }
 
@@ -2040,7 +2051,7 @@ function cbRenderTray() {
       },
       function (i) {
         var p = list[i];
-        return (p.w > 0 && p.h > 0) ? p.w / p.h : 0.75;
+        return cbAspect(p);
       },
       { targetRowHeight: 430, maxItemsPerRow: 3, boxSpacing: 6 }
     );
@@ -2794,11 +2805,10 @@ function cbAutoBestGeom(card, aspects) {
 function cbCardPageHTML(card) {
   if (card.mode === 'auto') {
     var photos = (card.pids || []).map(function (pid) { return cbPhotoById(pid); });
-    var aspects = photos.map(function (p) { return (p && p.w > 0 && p.h > 0) ? p.w / p.h : 0.75; });
+    var aspects = photos.map(cbAspect);
     var best = cbAutoBestGeom(card, aspects);
     var geom = best.geom;
-    card.canvas = aspects.length ? best.canvas : card.canvas;   /* для PDF */
-    var page = cbPageHTML(card.canvas, geom, function (i) {
+    var page = cbPageHTML(aspects.length ? best.canvas : card.canvas, geom, function (i) {
       var p = photos[i];
       if (!p) return '<div class="cb-slot"></div>';
       var html = '<div class="cb-slot cb-filled" data-cid="' + card.id + '" data-auto-idx="' + i + '" draggable="true">';
@@ -3170,7 +3180,7 @@ function cbPrintPdf() {
       html += '<div class="cbp-block"><h2>' + (ci + 1) + '. ' + cbEsc(cont.title) + '</h2><div class="cbp-flow">';
       cont.photoIds.forEach(function (pid) {
         var photo = cbPhotoById(pid);
-        if (photo && photo.dataUrl) html += '<img src="' + photo.dataUrl + '" style="width:' + sizePx[cont.size] + 'px;height:' + sizePx[cont.size] + 'px;">';
+        if (photo && cbPhotoView(photo).dataUrl) html += cbImgHtml(photo, 'width:' + sizePx[cont.size] + 'px;height:' + sizePx[cont.size] + 'px;').replace(/ loading="lazy"/g, '');
       });
       html += '</div>';
       if (cont.text) html += '<div class="cbp-text">' + cbEsc(cont.text) + '</div>';
@@ -3374,6 +3384,6 @@ cbHistoryReset();
 setTimeout(function () { cbProjModalOpen('launcher', true); }, 150);
 </script>
 <script src="exif-time.js?v=0.3.1"></script>
-<script src="studio.js?v=0.3.1"></script>
+<script src="studio.js?v=0.4.0"></script>
 </body>
 </html>

@@ -63,7 +63,8 @@ body.st-dl #stViewer { display: block; position: fixed; inset: 0; overflow-y: au
 .st-v-count { font-size: 10px; color: #6d6d6c; margin-left: 4px; }
 .st-v-ok { font-size: 10px; color: #c9956b; margin-left: 8px; }
 .st-v-grid { display: flex; flex-wrap: wrap; gap: 6px; }
-.st-v-grid img { height: 180px; width: auto; border-radius: 2px; background: #1d1d1b; }
+.st-v-frame { height: 180px; position: relative; max-width: 100%; }
+.st-v-grid img { height: 100%; width: 100%; object-fit: contain; border-radius: 2px; background: #1d1d1b; }
 .st-v-miss { height: 180px; width: 130px; display: flex; align-items: center; justify-content: center; text-align: center; font-size: 10px; color: #6d6d6c; border: 1px dashed #2a2a28; padding: 6px; word-break: break-all; }
 
 @media (max-width: 900px) {
@@ -82,16 +83,28 @@ body.st-dl #stViewer { display: block; position: fixed; inset: 0; overflow-y: au
 /* просмотр крупно */
 .st-lb { display: none; position: fixed; inset: 0; z-index: 900; background: #0d0d0d; flex-direction: column; }
 .st-lb-head .cb-spacer { flex: 1; }
+#stLbVersions:empty { display: none; }
+.st-lb-head .st-version { max-width: 154px; }
+@media (max-width: 800px) {
+  .st-lb .st-lb-head { flex-wrap: wrap; gap: 6px; padding: 8px; }
+  .st-lb-title { flex-basis: 100%; }
+}
 .st-lb.st-open { display: flex; }
 .st-lb-head { display: flex; align-items: center; gap: 8px; padding: 10px 16px; border-bottom: 1px solid #262626; }
 .st-lb-title { font-size: 13px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .st-lb-star { color: #c9956b; margin-left: 6px; }
 .st-lb-count { font-size: 11px; color: #6d6d6c; margin-right: 6px; }
 .st-lb-head button.st-on { border-color: #c9956b; color: #c9956b; }
-.st-lb-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; }
-.st-lb-body img { max-width: 100%; max-height: 100%; object-fit: contain; cursor: zoom-in; }
+.st-lb-body { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; overflow: hidden; container-type: size; }
+#stLbFrame { position: relative; flex: none; overflow: clip; }
+.st-lb-body:not(.st-full) #stLbFrame {
+  max-width: min(100cqw, 100cqh * var(--ratio));
+  max-height: min(100cqh, 100cqw / var(--ratio));
+}
+.st-lb-body img { width: 100%; height: 100%; object-fit: contain; cursor: zoom-in; }
 .st-lb-body.st-full { overflow: auto; align-items: flex-start; justify-content: flex-start; }
 .st-lb-body.st-full img { max-width: none; max-height: none; cursor: zoom-out; }
+body:has(.st-lb.st-open) #cbToast { z-index: 910; }
 .st-lb-note { font-size: 10px; color: #6d6d6c; text-align: center; padding: 6px 0 10px; }
 
 /* новая карточка прямо в поле карточек */
@@ -112,3 +125,43 @@ body.st-dl #stViewer { display: block; position: fixed; inset: 0; overflow-y: au
 .st-com-del { float: right; }
 .st-com-input { font-family: inherit; resize: vertical; border: 1px solid #2a2a28; border-radius: 3px; background: #1a1a18; color: #f2f2f1; }
 .st-v-coms { margin: -2px 0 10px; padding: 8px 12px; border-left: 2px solid #c9956b; background: #1d1a17; color: #e7c9a8; font-size: 12px; line-height: 1.5; }
+
+/* Выбор обработки и отдельное окно импорта */
+#stVersions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
+#stVersions > * { flex: 1 1 auto; min-width: 0; font-size: 11px; }
+.st-version { color-scheme: dark; border-color: #584432; color: #e7c9a8; cursor: pointer; }
+.st-version:disabled { color: #a3a09a; cursor: default; border-color: #353532; opacity: 1; }
+#stVersions button { padding: 6px 8px; }
+.st-drop { display: block; width: 100%; padding: 20px; margin: 14px 0; border: 1px dashed #806044; color: #e7c9a8; background: #201d1a; }
+.st-drop span { display: block; color: #a3a09a; margin-top: 4px; font-size: 11px; }
+.st-drop:hover, .cb-file-drag .st-drop { border-color: #c9956b; background: #2a231c; }
+body:has(#stModal.cb-open #stImport) #cbDropOverlay { display: none; }
+#stImport summary { cursor: pointer; font-size: 12px; color: #e7c9a8; }
+#stPublish { margin-left: auto; }
+#stPublish:disabled { color: #858581; background: #30302e; border-color: transparent; cursor: default; }
+.st-file-list { margin: 6px 0; font-size: 11px; max-height: 20vh; overflow-y: auto; word-break: break-word; line-height: 1.6; }
+@media (max-width: 600px) {
+  body.st-dl #stViewer { padding-inline: 14px; }
+  .st-v-head { flex-wrap: wrap; gap: 8px; }
+  .st-v-head > div { width: 100%; }
+  .st-v-head .st-status, .st-v-head .cb-spacer { display: none; }
+  .st-v-head select { flex: 1; }
+}
+
+/* Кнопка не перекрывает «в макете» и звезду. На сенсорном экране видна всегда. */
+.st-turn { position: absolute; right: 3px; top: 3px; z-index: 1; padding: 0; width: 26px; height: 26px;
+  display: grid; place-items: center; background: rgba(15,15,14,.78); border-color: #ffffff40; border-radius: 5px; }
+.st-turn:hover, .st-turn:focus-visible { background: #f2f2f1; color: #131313; }
+.cb-thumb.cb-used:is(:hover, :focus-within) { opacity: 1; }
+@media (hover: hover) and (pointer: fine) {
+  .cb-thumb:not(:hover):not(:focus-within) .st-turn { opacity: 0; }
+}
+/* Поменять местами стороны рамки до поворота. Квадраты доп. контента
+   достаточно повернуть на месте. */
+img[data-turn="1"] { transform: rotate(90deg); }
+img[data-turn="2"] { transform: rotate(180deg); }
+img[data-turn="3"] { transform: rotate(270deg); }
+:is(.cb-thumb, .cb-slot, .st-v-frame, #stLbFrame):has(> img:is([data-turn="1"], [data-turn="3"])) { container-type: size; }
+:is(.cb-thumb, .cb-slot, .st-v-frame, #stLbFrame) > img:is([data-turn="1"], [data-turn="3"]) {
+  position: absolute; width: 100cqh; height: 100cqw; top: 50%; left: 50%; translate: -50% -50%;
+}

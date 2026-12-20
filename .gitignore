@@ -4,3 +4,4 @@ __pycache__/
 s3.json
 key.json
 tests/shot-*.png
+tests/shot-*.jpg

@@ -69,6 +69,18 @@ function serve(proxy) {
   }
   const stateOf = (pid) => JSON.parse(s3.objects.get('projects/' + pid + '/state.json').toString());
   const waitSaved = (page) => page.waitForFunction(() => !App.dirty && !ST.saving, null, { timeout: 15000 });
+  async function dropFiles(page, selector, files) {
+    await page.evaluate(({ selector, files }) => {
+      const dt = new DataTransfer();
+      for (const [name, b64] of files) dt.items.add(new File([Uint8Array.from(atob(b64), (c) => c.charCodeAt(0))], name, { type: 'image/png' }));
+      const el = document.querySelector(selector);
+      for (const type of ['dragenter', 'dragover', 'drop']) el.dispatchEvent(new DragEvent(type, { bubbles: true, cancelable: true, dataTransfer: dt }));
+    }, { selector, files: files.map(([n, b]) => [n, b.toString('base64')]) });
+  }
+  async function chooseVersion(page, index) {
+    await page.selectOption('select.st-version:visible', { index });
+    await page.waitForFunction((i) => !ST.switching && ST.version === (ST.versions[i - 1] || ''), index);
+  }
 
   try {
     console.log('владелец');
@@ -92,7 +104,7 @@ function serve(proxy) {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'st-e2e-'));
     const files = [['IMG_0001.png', 1200, 1800, [200, 40, 40]], ['IMG_0002.png', 1800, 1200, [40, 200, 40]], ['IMG_0003.png', 1000, 1500, [40, 40, 200]], ['notes.txt']];
     const paths = files.map(([n, w, h, c]) => { const p = path.join(dir, n); fs.writeFileSync(p, n.endsWith('.txt') ? 'не картинка' : png(w, h, c)); return p; });
-    await owner.setInputFiles('#stFileInput', paths);
+    await dropFiles(owner, '#cbTrayGrid', paths.map((f) => [path.basename(f), fs.readFileSync(f)]));
     await owner.waitForFunction(() => App.photos.length === 3 && !ST.uploading, null, { timeout: 30000 });
     await waitSaved(owner);
     let st = stateOf(pid);
@@ -192,7 +204,10 @@ function serve(proxy) {
       const m = /filename\*=UTF-8''([^;]+)/.exec(cd);
       await page.click('[data-st=close]');
       execFileSync('unzip', ['-tq', f], { env: UTF });
-      return { file: f, suggested: m ? decodeURIComponent(m[1]) : cd, names: execFileSync('unzip', ['-Z1', f], { env: UTF }).toString().trim().split('\n') };
+      /* macOS unzip -Z1 портит часть кириллицы при выводе в pipe. Проверяем
+         имена прямо по оглавлению ZIP, проверку CRC через unzip оставляем. */
+      const names = JSON.parse(execFileSync('python3', ['-c', 'import sys,zipfile,json; print(json.dumps(zipfile.ZipFile(sys.argv[1]).namelist()))', f]));
+      return { file: f, suggested: m ? decodeURIComponent(m[1]) : cd, names };
     }
     let z = await download(ret, { scope: 'selection', folders: true, rename: true, shot: '6-download' });
     ok(z.names.join('|') === 'Платье 74595/Платье 74595_1.png|Платье 74595/Платье 74595_2.png|Юбка 100/Юбка 100_1.png|Новая от владельца/Новая от владельца_1.png', 'папками + переименовать: «карточка/карточка_позиция»', z.names);
@@ -210,6 +225,93 @@ function serve(proxy) {
     console.log('клиент тоже может скачать');
     z = await download(client, { scope: 'selection', folders: false, rename: true });
     ok(z.names.join('|') === 'Платье 74595_1.png|Платье 74595_2.png|Юбка 100_1.png|Новая от владельца_1.png', 'по ссылке редактирования — тоже, одной кучей с переименованием', z.names);
+
+    console.log('поворот и импорт версии');
+    const first = stateOf(pid).photos.find((p) => p.name === 'IMG_0001.png');
+    const thumb = '#cbTrayGrid .cb-thumb[data-pid="' + first.id + '"]';
+    const fidImg = 'img[data-fid="' + first.fid + '"]';
+    await owner.evaluate(async (id) => {
+      await stRefresh();
+      App.containers.push({ id: cbId(), size: 'm', title: 'Детали', photoIds: [id] });
+      stStar(id, true); cbRenderConts();
+    }, first.id);
+    await owner.click(thumb + ' .st-turn');
+    ok(await owner.evaluate((id) => cbAspect(cbPhotoById(id)) === 1.5, first.id), 'после поворота вертикальный кадр стал горизонтальным');
+    await owner.keyboard.press('Meta+z');
+    ok(await owner.evaluate((id) => cbAspect(cbPhotoById(id)) === 2 / 3, first.id), 'отмена поворота');
+    await owner.keyboard.press('Meta+Shift+z');
+    await owner.evaluate(() => stSave());
+    await waitSaved(owner);
+    ok(stateOf(pid).photos.find((p) => p.id === first.id).turns.base === 1 && await owner.locator('#cbCards ' + fidImg).first().getAttribute('data-turn') === '1', 'повтор и сохранение поворота в карточке');
+    await owner.click('#cbMenuFileBtn');
+    await owner.click('#cbMenuFile [data-st=version]');
+    const replaced = png(620, 310, [180, 90, 50]);
+    await dropFiles(owner, '#stVersionPick', [[first.name, replaced], [first.name, orig1]]);
+    ok(await owner.isDisabled('#stPublish') && /повторяется/.test(await owner.textContent('#stMatch')), 'импорт с неоднозначными именами не запускается');
+    await dropFiles(owner, '#stVersionPick', [['img_0001.PNG', replaced], ['чужой.png', orig1]]);
+    ok(/К замене · 1/.test(await owner.textContent('#stMatch')) && /чужой.png/.test(await owner.textContent('#stMatch'))
+      && ![...s3.objects.keys()].some((k) => k.includes('/versions/')), 'до подтверждения только сверка имён, лишний кадр помечен');
+    await SHOT(owner, '9-version-import');
+    await owner.click('#stPublish');
+    await owner.waitForFunction(() => !ST.uploading);
+    await waitSaved(owner);
+    const vid = await owner.evaluate(() => ST.version);
+    ok(vid && s3.objects.get('projects/' + pid + '/versions/' + vid + '/o/' + first.name).equals(replaced)
+      && s3.objects.get('projects/' + pid + '/o/' + first.fid).equals(orig1), 'новая обработка в соседней папке под тем же именем, исходник цел');
+    const current = stateOf(pid);
+    ok(current.photos.length === 3 && current.photos.find((p) => p.id === first.id).star && current.cards[0].approved
+      && current.cards[0].pids[1] === first.id, 'отбор, слоты, звёзды и согласование сохранены, нет лишних кадров');
+    ok(await owner.evaluate((sel) => {
+      const images = Array.from(document.querySelectorAll(sel));
+      return images.length === 3 && images.every((i) => i.src.includes('/versions/' + ST.version + '/') && !i.dataset.turn);
+    }, fidImg), 'версия 2 в галерее, карточке и доп. контенте, свой поворот');
+    await owner.hover(thumb);
+    await SHOT(owner, '10-gallery');
+    await owner.dblclick(thumb);
+    await owner.click('#stLbImg');
+    await owner.waitForFunction(() => document.getElementById('stLbImg').src.includes('/versions/' + ST.version + '/o/'));
+    await owner.selectOption('#stLbVersions select', { index: 0 });
+    await owner.waitForFunction((fid) => document.getElementById('stLbImg').src.includes('/o/' + fid), first.fid);
+    ok(await owner.evaluate(() => ST.lb.full && !ST.version && document.getElementById('stLbImg').dataset.turn === '1'), 'сравнение в крупном просмотре без потери кадра и масштаба');
+    await owner.selectOption('#stLbVersions select', { index: 1 });
+    await owner.waitForFunction((id) => ST.version === id && document.getElementById('stLbImg').src.includes('/versions/' + id + '/o/'), vid);
+    await owner.keyboard.press('Escape');
+    const versionRev = stateOf(pid).rev;
+    await chooseVersion(owner, 0);
+    ok(await owner.evaluate((sel) => !App.dirty && Array.from(document.querySelectorAll(sel)).every((i) => i.dataset.turn === '1' && !i.src.includes('/versions/')), fidImg), 'переключение вернуло первую обработку и поворот без правки проекта');
+    await owner.dblclick(thumb);
+    await owner.click('#stLbImg');
+    await owner.waitForFunction((fid) => document.getElementById('stLbImg').src.includes('/o/' + fid), first.fid);
+    ok(await owner.$eval('#stLbImg', (img) => img.dataset.turn === '1' && img.getBoundingClientRect().width === 1800), 'оригинал в 100 % с поворотом, без старого кэша');
+    await owner.keyboard.press('Escape');
+    await owner.evaluate(() => { window.print = function () {}; cbPrintPdf(); });
+    ok(await owner.locator('#cbPrint ' + fidImg + '[data-turn="1"]').count() === 2, 'PDF использует выбранную версию и ориентацию');
+    await client.reload();
+    await client.waitForSelector('#stVersions select');
+    ok(await client.inputValue('#stVersions select') === vid && !await client.locator('[data-st=version]').count(), 'клиент сразу видит последнюю обработку без доступа к импорту');
+    await chooseVersion(client, 0);
+    await ret.reload();
+    await ret.waitForSelector('#stViewer select');
+    ok(await ret.inputValue('#stViewer select') === vid && (await ret.locator('#stViewer ' + fidImg).first().getAttribute('src')).includes(vid)
+      && stateOf(pid).rev === versionRev, 'независимый выбор по ссылке скачивания');
+    const zipPhoto = (z) => execFileSync('unzip', ['-p', z.file, first.name]);
+    z = await download(ret, { scope: 'all' });
+    ok(z.suggested.includes('Версия 2') && zipPhoto(z).equals(replaced), 'ZIP с новой обработкой и исходным именем файла');
+    await chooseVersion(ret, 0);
+    z = await download(ret, { scope: 'all' });
+    ok(z.suggested.includes('Версия 1') && zipPhoto(z).equals(orig1), 'ZIP первой версии содержит прежний оригинал');
+    await chooseVersion(owner, 1);
+    await owner.click('#stVersions [data-st=version]');
+    await owner.setInputFiles('#stVersionInput', { name: first.name, mimeType: 'image/png', buffer: Buffer.from('broken') });
+    await owner.click('#stPublish');
+    await owner.waitForSelector('#stModal.cb-open .st-err');
+    ok(await owner.evaluate((id) => ST.version === id && ST.versions.length === 1, vid), 'сбой обработки не публикует неполную версию');
+    await owner.click('#stModal [data-st=close]');
+    await dropFiles(owner, '#cbTrayGrid', [[first.name, orig1], ['new.png', replaced]]);
+    await owner.waitForFunction(() => !ST.uploading);
+    await waitSaved(owner);
+    ok(stateOf(pid).photos.length === 4 && stateOf(pid).photos[3].name === 'new.png'
+      && await owner.evaluate((id) => ST.version === id && ST.versions.length === 1, vid), 'после импорта обычное перетаскивание пропускает дубль и добавляет новый кадр, без замены');
 
     console.log('смена ссылки');
     await owner.click('.st-bar-right [data-st=links]');
@@ -309,7 +411,7 @@ function serve(proxy) {
     ok(st.photos.filter((p) => p.star).map((p) => p.name).sort().join('|') === '0004 1.jpg|A_0002.jpg' && st.photos.find((p) => p.star).star.by, 'отметки сохранены в отборе (кто отметил)');
 
     console.log('комментарии к карточке');
-    await owner.click('#stModalPanel [data-st=close]').catch(() => {});
+    if (await owner.isVisible('#stModal.cb-open [data-st=close]')) await owner.click('#stModalPanel [data-st=close]');
     await owner.click('.cb-card:has(.cb-title[value="Сумка 555"]) [data-st=com]').catch(async () => {
       const cid = await owner.evaluate(() => App.cards.find((c) => c.title === 'Сумка 555').id);
       await owner.click('.cb-card[data-cid="' + cid + '"] .st-com-btn');
@@ -355,7 +457,7 @@ function serve(proxy) {
     execFileSync('unzip', ['-q', zc.file, '-d', xd], { env: UTF });
     const dims = execFileSync('python3', ['-c', 'from PIL import Image;import sys;im=Image.open(sys.argv[1]);print(im.format, im.size[0], im.size[1])', path.join(xd, noteName)]).toString().trim();
     ok(/^JPEG 1600 \d+$/.test(dims), 'комментарий — настоящий JPEG 1600 px', dims);
-    fs.copyFileSync(path.join(xd, noteName), path.join(__dirname, 'shot-note.jpg'));
+    if (process.env.SHOTS) fs.copyFileSync(path.join(xd, noteName), path.join(__dirname, 'shot-note.jpg'));
     const zf = await download(owner, { scope: 'selection', folders: false, rename: false });
     ok(zf.names.indexOf('Сумка 555_00_КОММЕНТАРИЙ.jpg') !== -1, 'одной кучей — «карточка_00_КОММЕНТАРИЙ.jpg»', zf.names);
 

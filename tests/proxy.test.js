@@ -125,6 +125,44 @@ function httpReq(method, url, body) {
   await zipTest('ZIP64', G);
   delete process.env.ZIP_FORCE64;
 
+  console.log('версии');
+  const prepare = { pid, op: 'prepare', base: '' };
+  ok((await call('upload', prepare, G)).status === 403, 'клиент не может начать импорт версии');
+  const version = (await call('upload', prepare, O)).data.version;
+  const data = Buffer.from('новый вариант'), name = 'IMG_0001.jpg';
+  const file = { fid: 'f1', name, size: data.length, crc: crc32(data), w: 300, h: 450 };
+  const start = { pid, op: 'start', version, files: [file] };
+  ok((await call('upload', { ...start, files: [{ ...file, name: '../bad' }] }, O)).status === 400, 'имя не может быть путём');
+  const put = (await call('upload', start, O)).data.files[0];
+  await httpReq('PUT', put.put, data);
+  const publish = { pid, op: 'publish', base: '', version, files: [file] };
+  ok((await call('upload', publish, O)).status === 400 && !(await call('state', null, R, { pid })).data.versions.length, 'незаконченная версия не видна');
+  await httpReq('PUT', put.preview, Buffer.from('preview v2'));
+  ok((await call('upload', publish, G)).status === 403 && (await call('upload', publish, R)).status === 403, 'публикация только для владельца');
+  ok((await call('upload', { ...publish, files: [file, file] }, O)).status === 400, 'публикация с дублями отклонена');
+  ok((await call('upload', { ...publish, files: [{ ...file, fid: 'f2' }] }, O)).status === 400, 'нельзя подменить кадр с другим именем');
+  ok((await call('upload', publish, O)).status === 200 && (await call('state', null, G, { pid })).data.versions[0] === version, 'завершённая версия доступна по прежней ссылке');
+  ok((await call('upload', start, O)).status === 409 && (await call('upload', prepare, O)).status === 409, 'уже опубликованная версия защищена от повторного импорта');
+  const getMedia = async (version) => (await call('media', { pid, version, fids: ['f1', 'f2'], orig: true }, R)).data.media;
+  const v1 = await getMedia(), v2 = await getMedia(version);
+  ok((await httpReq('GET', v1.f1.orig)).body.equals(small) && (await httpReq('GET', v2.f1.orig)).body.equals(data)
+    && (await httpReq('GET', v2.f2.orig)).body.equals(big), 'вторая версия меняет только загруженный кадр, первая цела');
+  ok((await call('media', { pid: c2.data.id, version, fids: ['f1'] }, O)).status === 404, 'версия доступна только внутри своего проекта');
+  const v3id = (await call('upload', { ...prepare, base: version }, O)).data.version;
+  const file2 = { ...file, fid: 'f2', name: 'IMG_0002.jpg', size: big.length, crc: crc32(big) };
+  const multi = (await call('upload', { ...start, version: v3id, files: [file2] }, O)).data.files[0];
+  const tags = [];
+  for (const [i, url] of multi.parts.entries()) tags.push((await httpReq('PUT', url, big.subarray(i * multi.partSize, (i + 1) * multi.partSize))).headers.etag);
+  await httpReq('PUT', multi.preview, Buffer.from('preview v3'));
+  await call('upload', { pid, op: 'done', version: v3id, name: file2.name, fid: file2.fid, uploadId: multi.uploadId, etags: tags }, O);
+  ok((await call('upload', { ...publish, version: v3id, base: version, files: [file2] }, O)).status === 200, 'многочастный оригинал в новой версии');
+  const v3 = await getMedia(v3id);
+  ok(v3.f1.source === version && v3.f2.source === v3id && (await httpReq('GET', v3.f2.orig)).body.equals(big), 'версия 3 наследует обработку из версии 2');
+
+  const concurrent = await Promise.all([G, O].map((auth) => call('save', { pid, baseRev: 3, state: rs }, auth)));
+  ok(concurrent.map((r) => r.status).sort().join() === '200,409', 'два одновременных сохранения не перетирают правки');
+  ok((await call('state', null, R, { pid })).data.versions.length === 2, 'сохранение со старой страницы не удаляет версии');
+
   const broken = JSON.parse(JSON.stringify((await call('state', null, O, { pid })).data.state));
   s3.objects.set('projects/' + pid + '/o/f1', Buffer.from('испорчено'));
   const zb = await call('zip', { pid, op: 'start' }, O);

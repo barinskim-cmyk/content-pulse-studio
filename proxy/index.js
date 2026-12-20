@@ -19,6 +19,8 @@
      projects/<pid>/state.json   отбор (карточки, подписи, согласования, журнал), поле rev
      projects/<pid>/o/<fid>      оригинал кадра (имя файла — в отборе, ключ — латиница)
      projects/<pid>/p/<fid>.jpg  превью (делает браузер при загрузке)
+     projects/<pid>/versions/<vid>/{o,p}/...  замены по исходным именам
+     projects/<pid>/versions/index/<vid>.json  опубликованный набор замен
      shares/<token>.json         {pid, mode: edit|download} — по токену находится проект
      exports/<rand>.zip          архивы скачивания (удаляются правилом бакета через 3 дня)
 
@@ -339,11 +341,23 @@ async function doDelete(pid) {
    свои правки с ним и сохраняет ещё раз. */
 
 async function doState(pid) {
-  const s = await s3GetJson(P(pid) + 'state.json');
+  const [s, meta, versions] = await Promise.all([
+    s3GetJson(P(pid) + 'state.json'), s3GetJson(P(pid) + 'meta.json'), listVersions(pid)
+  ]);
   if (!s) return fail(404, 'Нет отбора');
-  const meta = await s3GetJson(P(pid) + 'meta.json');
   s.name = (meta && meta.name) || s.name;
-  return ok({ state: s });
+  return ok({ state: s, versions });
+}
+
+/* Два одновременных запроса к одному экземпляру функции не должны оба
+   прочитать одну и ту же rev и перезаписать друг друга до проверки 409. */
+const pendingWrites = new Map();
+async function writeProject(pid, write) {
+  const previous = pendingWrites.get(pid) || Promise.resolve();
+  const current = previous.then(write, write);
+  pendingWrites.set(pid, current);
+  try { return await current; }
+  finally { if (pendingWrites.get(pid) === current) pendingWrites.delete(pid); }
 }
 
 async function doSave(pid, req, who) {
@@ -366,17 +380,89 @@ async function doSave(pid, req, who) {
   return ok({ rev: st.rev, savedAt: st.savedAt });
 }
 
+/* Версии не входят в отбор. Сохранение карточки из другой вкладки (в том
+   числе старой страницей) не может откатить публикацию. Первая версия —
+   обычные o/ и p/, у остальных отдельный индекс по постоянному fid. */
+const VERSION_RE = /^v\d{13}-[a-f0-9]{16}$/;
+const indexPrefix = (pid) => P(pid) + 'versions/index/';
+const versionPrefix = (pid, id) => P(pid) + 'versions/' + id + '/';
+const validName = (s) => typeof s === 'string' && !!s && s !== '.' && s !== '..' && !/[\\/\x00-\x1f]/.test(s) && Buffer.byteLength(s) <= 512;
+const nameKey = (name) => name.normalize('NFC').toLowerCase();
+
+async function listVersions(pid) {
+  const prefix = indexPrefix(pid);
+  const { keys } = await s3List(prefix);
+  return keys.filter((k) => k.endsWith('.json')).map((k) => k.slice(prefix.length, -5)).filter((id) => VERSION_RE.test(id)).sort();
+}
+
+async function versionFiles(pid, id) {
+  if (!id) return {};
+  const files = VERSION_RE.test(id) && await s3GetJson(indexPrefix(pid) + id + '.json');
+  if (!files) throw Object.assign(new Error('Версия не найдена'), { status: 404 });
+  return files;
+}
+
+function photoKeys(pid, fid, file) {
+  const prefix = file ? versionPrefix(pid, file.version) : P(pid);
+  const name = file ? file.name : fid;
+  return { orig: prefix + 'o/' + name, preview: prefix + 'p/' + name + '.jpg' };
+}
+
+async function publishVersion(pid, req) {
+  const id = req.version;
+  if (!VERSION_RE.test(id) || !Array.isArray(req.files) || !req.files.length) return fail(400, 'Нет кадров для новой версии');
+  const [state, versions, uploaded] = await Promise.all([
+    s3GetJson(P(pid) + 'state.json'), listVersions(pid), s3List(versionPrefix(pid, id))
+  ]);
+  if (!state) return fail(404, 'Нет съёмки');
+  const last = versions[versions.length - 1] || '';
+  if (last !== req.base || id <= last) return fail(409, 'Уже есть новая версия. Обновите страницу и проверьте кадры.');
+  const files = await versionFiles(pid, last);
+  const byName = new Map(), seen = new Set(), keys = new Set(uploaded.keys);
+  for (const p of state.photos) {
+    if (!p.fid || !validName(p.name)) continue;
+    const key = nameKey(p.name);
+    byName.set(key, byName.has(key) ? null : p);
+  }
+  for (const f of req.files) {
+    const p = f && validName(f.name) && byName.get(nameKey(f.name));
+    if (!p || p.name !== f.name || p.fid !== f.fid || !FID_RE.test(f.fid) || seen.has(f.fid)) return fail(400, 'Имя файла не совпало или повторяется');
+    if (![f.w, f.h, f.size].every((n) => Number.isSafeInteger(n) && n > 0) || f.crc !== (f.crc >>> 0)) return fail(400, 'Неверные данные кадра');
+    const file = { version: id, name: p.name, w: f.w, h: f.h, size: f.size, crc: f.crc };
+    const paths = photoKeys(pid, p.fid, file);
+    if (!keys.has(paths.orig) || !keys.has(paths.preview)) return fail(400, 'Не загрузился оригинал или превью ' + p.name);
+    seen.add(p.fid);
+    files[p.fid] = file;
+  }
+  /* Единственная точка публикации. Неизменившиеся кадры ссылаются на старые
+     файлы, так что ни копирования, ни обхода цепочки версий при чтении нет. */
+  await s3PutJson(indexPrefix(pid) + id + '.json', files);
+  return ok({ versions: versions.concat(id) });
+}
+
 /* ---------- загрузка кадров (владелец) ----------
    start: на каждый файл — ссылка на оригинал (крупный — частями) и на превью.
    done: собрать многочастный оригинал. */
 
 async function doUpload(pid, req) {
+  if (req.op === 'prepare') {
+    const versions = await listVersions(pid);
+    if ((versions[versions.length - 1] || '') !== req.base) return fail(409, 'Уже есть новая версия. Обновите страницу.');
+    return ok({ version: 'v' + Date.now() + '-' + crypto.randomBytes(8).toString('hex') });
+  }
+  if (req.op === 'publish') return writeProject(pid, () => publishVersion(pid, req));
+  if (req.version) {
+    if (!VERSION_RE.test(req.version)) return fail(400, 'Неверная версия');
+    if (await s3GetJson(indexPrefix(pid) + req.version + '.json')) return fail(409, 'Эта версия уже опубликована');
+  }
   if (req.op === 'start') {
     const files = (req.files || []).slice(0, 200), out = [];
     for (const f of files) {
       if (!FID_RE.test(String(f.fid || ''))) return fail(400, 'Плохой номер кадра');
-      const size = +f.size || 0, key = P(pid) + 'o/' + f.fid;
-      const item = { fid: f.fid, preview: s3Presign('PUT', P(pid) + 'p/' + f.fid + '.jpg', PUT_TTL) };
+      if (req.version && !validName(f.name)) return fail(400, 'Плохое имя файла');
+      const paths = photoKeys(pid, f.fid, req.version && { version: req.version, name: f.name });
+      const size = +f.size || 0, key = paths.orig;
+      const item = { fid: f.fid, preview: s3Presign('PUT', paths.preview, PUT_TTL) };
       if (size <= UPLOAD_PART) item.put = s3Presign('PUT', key, PUT_TTL);
       else {
         const uploadId = await s3StartMultipart(key, f.type);
@@ -390,19 +476,25 @@ async function doUpload(pid, req) {
   }
   if (req.op === 'done') {
     if (!FID_RE.test(String(req.fid || '')) || !req.uploadId || !Array.isArray(req.etags) || !req.etags.length) return fail(400, 'Нет частей');
-    await s3CompleteMultipart(P(pid) + 'o/' + req.fid, req.uploadId, req.etags);
+    if (req.version && !validName(req.name)) return fail(400, 'Плохое имя файла');
+    const paths = photoKeys(pid, req.fid, req.version && { version: req.version, name: req.name });
+    await s3CompleteMultipart(paths.orig, req.uploadId, req.etags);
     return ok({ ok: true });
   }
   return fail(400, 'Неизвестная операция');
 }
 
 /** Ссылки на превью (и при orig — на оригиналы) для показа на странице. */
-function doMedia(pid, req) {
+async function doMedia(pid, req) {
+  const files = await versionFiles(pid, req.version);
   const fids = (req.fids || []).filter((f) => FID_RE.test(String(f))).slice(0, 2000);
-  const out = {};
+  const out = Object.create(null);
   fids.forEach((f) => {
-    out[f] = { preview: s3Presign('GET', P(pid) + 'p/' + f + '.jpg', MEDIA_TTL) };
-    if (req.orig) out[f].orig = s3Presign('GET', P(pid) + 'o/' + f, MEDIA_TTL);
+    const file = Object.hasOwn(files, f) && files[f];
+    const paths = photoKeys(pid, f, file);
+    out[f] = { preview: s3Presign('GET', paths.preview, MEDIA_TTL) };
+    if (file) Object.assign(out[f], { w: file.w, h: file.h, size: file.size, source: file.version });
+    if (req.orig) out[f].orig = s3Presign('GET', paths.orig, MEDIA_TTL);
   });
   return ok({ media: out, ttl: MEDIA_TTL });
 }
@@ -549,9 +641,11 @@ async function doZip(pid, req) {
   if (!/^exports\/[0-9a-f]{32}\.zip$/.test(String(req.key || '')) || !req.uploadId) return fail(400, 'Нет архива');
   if (req.op === 'part') {
     const t0 = Date.now();
-    const state = await s3GetJson(P(pid) + 'state.json');
-    const byFid = {};
-    ((state && state.photos) || []).forEach((p) => { if (p && p.fid) byFid[p.fid] = p; });
+    const [state, files] = await Promise.all([s3GetJson(P(pid) + 'state.json'), versionFiles(pid, req.version)]);
+    const byFid = Object.create(null);
+    ((state && state.photos) || []).forEach((p) => {
+      if (p && p.fid) byFid[p.fid] = Object.hasOwn(files, p.fid) ? files[p.fid] : p;
+    });
     const dt = dosDateTime(new Date());
     const entries = (req.entries || []).map((e) => {
       if (e.note !== undefined) {
@@ -561,7 +655,7 @@ async function doZip(pid, req) {
       const p = byFid[e.fid];
       if (!p || !FID_RE.test(e.fid)) throw Object.assign(new Error('Кадра нет в отборе: ' + e.fid), { status: 400 });
       if (!(p.size > 0) || typeof p.crc !== 'number') throw Object.assign(new Error('У кадра нет размера или CRC: ' + (p.name || e.fid)), { status: 422 });
-      return { key: P(pid) + 'o/' + e.fid, name: Buffer.from(zipName(e.name || p.name), 'utf8'), size: +p.size, crc: p.crc >>> 0 };
+      return { key: photoKeys(pid, e.fid, Object.hasOwn(files, e.fid) && files[e.fid]).orig, name: Buffer.from(zipName(e.name || p.name), 'utf8'), size: +p.size, crc: p.crc >>> 0 };
     });
     let offset = +req.offset || 0;
     /* длина куска известна заранее: заголовки + данные (+ оглавление и конец, если последний) */
@@ -638,9 +732,9 @@ module.exports.handler = async function (event) {
     if (a === 'share') r = await doShare(pid, req);
     else if (a === 'delete') r = await doDelete(pid);
     else if (a === 'state') r = await doState(pid);
-    else if (a === 'save') r = await doSave(pid, req, who);
+    else if (a === 'save') r = await writeProject(pid, () => doSave(pid, req, who));
     else if (a === 'upload') r = await doUpload(pid, req);
-    else if (a === 'media') r = doMedia(pid, req);
+    else if (a === 'media') r = await doMedia(pid, req);
     else if (a === 'zip') r = await doZip(pid, req);
     else if (a === 'exif') r = await doExif(pid, req);
     else if (a === 'note') r = doNote(pid, req);
