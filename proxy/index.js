@@ -21,6 +21,7 @@
      projects/<pid>/p/<fid>.jpg  превью (делает браузер при загрузке)
      projects/<pid>/versions/<vid>/{o,p}/...  замены по исходным именам
      projects/<pid>/versions/index/<vid>.json  опубликованный набор замен
+     projects/<pid>/versions/names.json        подписи владельца по vid (base для версии 1)
      shares/<token>.json         {pid, mode: edit|download} — по токену находится проект
      exports/<rand>.zip          архивы скачивания (удаляются правилом бакета через 3 дня)
 
@@ -341,12 +342,12 @@ async function doDelete(pid) {
    свои правки с ним и сохраняет ещё раз. */
 
 async function doState(pid) {
-  const [s, meta, versions] = await Promise.all([
-    s3GetJson(P(pid) + 'state.json'), s3GetJson(P(pid) + 'meta.json'), listVersions(pid)
+  const [s, meta, versions, names] = await Promise.all([
+    s3GetJson(P(pid) + 'state.json'), s3GetJson(P(pid) + 'meta.json'), listVersions(pid), readVersionNames(pid)
   ]);
   if (!s) return fail(404, 'Нет отбора');
   s.name = (meta && meta.name) || s.name;
-  return ok({ state: s, versions });
+  return ok({ state: s, versions, versionNames: visibleNames(versions, names) });
 }
 
 /* Два одновременных запроса к одному экземпляру функции не должны оба
@@ -395,6 +396,36 @@ async function listVersions(pid) {
   return keys.filter((k) => k.endsWith('.json')).map((k) => k.slice(prefix.length, -5)).filter((id) => VERSION_RE.test(id)).sort();
 }
 
+/* Подписи храним отдельно от имён файлов и общего отбора. Сохранение
+   карточек со старой страницы или по гостевой ссылке их не меняет. */
+async function readVersionNames(pid) {
+  return await s3GetJson(P(pid) + 'versions/names.json') || {};
+}
+
+function visibleNames(versions, names) {
+  return Object.fromEntries(['base', ...versions].filter((id) => names[id]).map((id) => [id, names[id]]));
+}
+
+async function setVersionName(pid, id, name) {
+  if (typeof name !== 'string') throw Object.assign(new Error('Некорректное название версии'), { status: 400 });
+  const names = await readVersionNames(pid);
+  const clean = name.replace(/[\s\x00-\x1f]+/g, ' ').trim();
+  if (clean.length > 48) throw Object.assign(new Error('Название должно быть не длиннее 48 символов'), { status: 400 });
+  if (clean) names[id || 'base'] = clean;
+  else delete names[id || 'base'];
+  await s3PutJson(P(pid) + 'versions/names.json', names);
+  return names;
+}
+
+async function renameVersion(pid, req) {
+  if (typeof req.version !== 'string') return fail(400, 'Укажите версию');
+  const versions = await listVersions(pid);
+  if (req.version && !versions.includes(req.version)) return fail(404, 'Версия не найдена');
+  if (!req.version && !await s3GetJson(P(pid) + 'meta.json')) return fail(404, 'Нет съёмки');
+  const names = await setVersionName(pid, req.version, req.name);
+  return ok({ versions, versionNames: visibleNames(versions, names) });
+}
+
 async function versionFiles(pid, id) {
   if (!id) return {};
   const files = VERSION_RE.test(id) && await s3GetJson(indexPrefix(pid) + id + '.json');
@@ -436,8 +467,10 @@ async function publishVersion(pid, req) {
   }
   /* Единственная точка публикации. Неизменившиеся кадры ссылаются на старые
      файлы, так что ни копирования, ни обхода цепочки версий при чтении нет. */
+  const names = req.name ? await setVersionName(pid, id, req.name) : await readVersionNames(pid);
   await s3PutJson(indexPrefix(pid) + id + '.json', files);
-  return ok({ versions: versions.concat(id) });
+  versions.push(id);
+  return ok({ versions, versionNames: visibleNames(versions, names) });
 }
 
 /* ---------- загрузка кадров (владелец) ----------
@@ -445,6 +478,7 @@ async function publishVersion(pid, req) {
    done: собрать многочастный оригинал. */
 
 async function doUpload(pid, req) {
+  if (req.op === 'rename') return writeProject(pid, () => renameVersion(pid, req));
   if (req.op === 'prepare') {
     const versions = await listVersions(pid);
     if ((versions[versions.length - 1] || '') !== req.base) return fail(409, 'Уже есть новая версия. Обновите страницу.');
@@ -487,6 +521,8 @@ async function doUpload(pid, req) {
 /** Ссылки на превью (и при orig — на оригиналы) для показа на странице. */
 async function doMedia(pid, req) {
   const files = await versionFiles(pid, req.version);
+  /* Для пересчёта размера ZIP достаточно размеров заменённых файлов. */
+  if (req.sizesOnly) return ok({ sizes: Object.fromEntries(Object.entries(files).map(([fid, f]) => [fid, f.size])) });
   const fids = (req.fids || []).filter((f) => FID_RE.test(String(f))).slice(0, 2000);
   const out = Object.create(null);
   fids.forEach((f) => {

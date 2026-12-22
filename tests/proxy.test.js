@@ -126,6 +126,11 @@ function httpReq(method, url, body) {
   delete process.env.ZIP_FORCE64;
 
   console.log('версии');
+  const rename = { pid, op: 'rename', version: '', name: '  Первый   ЦК  ' };
+  ok((await call('upload', rename, G)).status === 403 && (await call('upload', rename, R)).status === 403, 'названия задаёт только владелец');
+  ok((await call('upload', rename, O)).data.versionNames.base === 'Первый ЦК', 'можно подписать даже единственную версию');
+  ok((await call('upload', { ...rename, name: 'Ц'.repeat(49) }, O)).status === 400, 'слишком длинная подпись отклонена');
+  ok((await call('upload', { ...rename, version: 'unknown' }, O)).status === 404, 'несуществующую версию подписать нельзя');
   const prepare = { pid, op: 'prepare', base: '' };
   ok((await call('upload', prepare, G)).status === 403, 'клиент не может начать импорт версии');
   const version = (await call('upload', prepare, O)).data.version;
@@ -135,13 +140,19 @@ function httpReq(method, url, body) {
   ok((await call('upload', { ...start, files: [{ ...file, name: '../bad' }] }, O)).status === 400, 'имя не может быть путём');
   const put = (await call('upload', start, O)).data.files[0];
   await httpReq('PUT', put.put, data);
-  const publish = { pid, op: 'publish', base: '', version, files: [file] };
+  const publish = { pid, op: 'publish', base: '', version, files: [file], name: 'Теплее' };
   ok((await call('upload', publish, O)).status === 400 && !(await call('state', null, R, { pid })).data.versions.length, 'незаконченная версия не видна');
   await httpReq('PUT', put.preview, Buffer.from('preview v2'));
   ok((await call('upload', publish, G)).status === 403 && (await call('upload', publish, R)).status === 403, 'публикация только для владельца');
   ok((await call('upload', { ...publish, files: [file, file] }, O)).status === 400, 'публикация с дублями отклонена');
   ok((await call('upload', { ...publish, files: [{ ...file, fid: 'f2' }] }, O)).status === 400, 'нельзя подменить кадр с другим именем');
   ok((await call('upload', publish, O)).status === 200 && (await call('state', null, G, { pid })).data.versions[0] === version, 'завершённая версия доступна по прежней ссылке');
+  const names = (await call('state', null, R, { pid })).data.versionNames;
+  ok(names.base === 'Первый ЦК' && names[version] === 'Теплее', 'обе подписи видны по ссылке скачивания');
+  const sizes = (await call('media', { pid, version, sizesOnly: true }, R)).data;
+  ok(sizes.sizes.f1 === data.length && !sizes.sizes.f2 && !sizes.media, 'для ZIP отданы только размеры замен');
+  ok((await call('upload', { ...rename, version, name: 'Финал' }, O)).data.versionNames[version] === 'Финал', 'новая подпись без повторной загрузки файлов');
+  ok(!(await call('upload', { ...rename, name: ' ' }, O)).data.versionNames.base, 'подпись можно убрать');
   ok((await call('upload', start, O)).status === 409 && (await call('upload', prepare, O)).status === 409, 'уже опубликованная версия защищена от повторного импорта');
   const getMedia = async (version) => (await call('media', { pid, version, fids: ['f1', 'f2'], orig: true }, R)).data.media;
   const v1 = await getMedia(), v2 = await getMedia(version);
@@ -162,6 +173,7 @@ function httpReq(method, url, body) {
   const concurrent = await Promise.all([G, O].map((auth) => call('save', { pid, baseRev: 3, state: rs }, auth)));
   ok(concurrent.map((r) => r.status).sort().join() === '200,409', 'два одновременных сохранения не перетирают правки');
   ok((await call('state', null, R, { pid })).data.versions.length === 2, 'сохранение со старой страницы не удаляет версии');
+  ok((await call('state', null, G, { pid })).data.versionNames[version] === 'Финал', 'сохранение карточек не стирает подписи');
 
   const broken = JSON.parse(JSON.stringify((await call('state', null, O, { pid })).data.state));
   s3.objects.set('projects/' + pid + '/o/f1', Buffer.from('испорчено'));

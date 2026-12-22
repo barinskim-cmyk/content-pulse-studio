@@ -128,7 +128,16 @@ body:has(.st-lb.st-open) #cbToast { z-index: 910; }
 
 /* Выбор обработки и отдельное окно импорта */
 #stVersions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
-#stVersions > * { flex: 1 1 auto; min-width: 0; font-size: 11px; }
+#stVersions > * { min-width: 0; font-size: 11px; }
+#stVersions select { flex: 1 1 90px; }
+#stVersions.st-named [data-st="version"] { flex: 1 0 100%; }
+#stVersions [data-st="rename-version"] { display: grid; place-items: center; padding: 5px 7px; }
+.st-name-label { display: block; color: #aaa59e; }
+#stDlVersion { width: 100%; padding: 8px; }
+.st-zip-name { color: #e7c9a8; overflow-wrap: anywhere; }
+[data-st="dl-go"]:disabled { opacity: .5; cursor: wait; }
+.st-v-head .st-version { max-width: min(390px, 42vw); min-width: 0; }
+.st-lb-head #stLbVersions .st-version { max-width: min(320px, 36vw); }
 .st-version { color-scheme: dark; border-color: #584432; color: #e7c9a8; cursor: pointer; }
 .st-version:disabled { color: #a3a09a; cursor: default; border-color: #353532; opacity: 1; }
 #stVersions button { padding: 6px 8px; }
@@ -145,7 +154,7 @@ body:has(#stModal.cb-open #stImport) #cbDropOverlay { display: none; }
   .st-v-head { flex-wrap: wrap; gap: 8px; }
   .st-v-head > div { width: 100%; }
   .st-v-head .st-status, .st-v-head .cb-spacer { display: none; }
-  .st-v-head select { flex: 1; }
+  .st-v-head select.st-version { flex: 1; max-width: none; }
 }
 
 /* Кнопка не перекрывает «в макете» и звезду. На сенсорном экране видна всегда. */

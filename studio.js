@@ -18,7 +18,7 @@
    Префикс функций — st*. Без фреймворков, как Cardboard.
    ============================================================ */
 
-var ST_VERSION = '0.4.0';
+var ST_VERSION = '0.4.1';
 var ST_PROXY = 'https://functions.yandexcloud.net/d4e00ctqnc5ki2n86c7c';
 if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) && window.ST_PROXY_OVERRIDE) ST_PROXY = window.ST_PROXY_OVERRIDE;
 
@@ -35,6 +35,7 @@ var ST = {
   again: false,
   editSeq: 0,
   versions: [],      /* опубликованные замены, от старых к новым */
+  versionNames: {},  /* подписи владельца. У первой версии ключ base */
   version: '',       /* выбор только в этой вкладке. '' — исходная съёмка */
   switching: false,
   media: {},         /* fid -> превью и размеры выбранной версии */
@@ -298,7 +299,7 @@ function stOpenProject(pid, meta) {
   stModalClose();
   if (ST.pid && ST.pid !== pid && App.dirty) stSave();
   ST.pid = pid; ST.media = {}; ST.mediaAt = 0; ST.orig = {};
-  ST.versions = []; ST.version = ''; ST.previousView = null;
+  ST.versions = []; ST.versionNames = {}; ST.version = ''; ST.previousView = null;
   if (meta) ST.meta = meta;
   else if (ST.role === 'owner') ST.meta = (ST._projects || []).filter(function (p) { return p.id === pid; })[0] || null;
   if (ST.role === 'owner') location.hash = 'p=' + pid;
@@ -306,6 +307,7 @@ function stOpenProject(pid, meta) {
   stCallOk('state', null, { pid: pid }).then(function (d) {
     var s = d.state;
     ST.versions = d.versions || [];
+    ST.versionNames = d.versionNames || {};
     ST.version = stLatestVersion();
     return stLoadMedia(s.photos).then(function () { return s; });
   }).then(function (s) {
@@ -354,30 +356,82 @@ cbPhotoView = function (p) {
 };
 
 function stLatestVersion() { return ST.versions[ST.versions.length - 1] || ''; }
-function stVersionLabel() { return 'Версия ' + (ST.versions.indexOf(ST.version) + 2); }
+function stShowVersions() { return !!(ST.versions.length || ST.versionNames.base); }
+function stVersionLabel(id) {
+  if (id === undefined) id = ST.version;
+  var name = ST.versionNames[id || 'base'];
+  return 'Версия ' + (ST.versions.indexOf(id) + 2) + (name ? ' · ' + name : '');
+}
 
-function stSyncVersions(versions) {
-  if (!versions || stSame(versions, ST.versions)) return;
-  ST.versions = versions;
+function stSyncVersions(data) {
+  var names = data.versionNames || {};
+  if (!data.versions || (stSame(data.versions, ST.versions) && stSame(names, ST.versionNames))) return;
+  ST.versions = data.versions;
+  ST.versionNames = names;
   stVersionBar();
   if (ST.mode === 'download') stRenderViewer();
   if (ST.lb) stLbShow();
+  var dl = document.querySelector('#stModal.cb-open #stDlVersion');
+  if (dl) {
+    dl.innerHTML = stVersionOptions(dl.value);
+    dl.title = stVersionLabel(dl.value);
+  }
 }
 
-function stVersionSelect() {
-  return '<select class="st-version" aria-label="Версия съёмки"' + (ST.versions.length ? '' : ' disabled') + '>'
-    + [''].concat(ST.versions).map(function (id, i) {
-      return '<option value="' + stEsc(id) + '"' + (id === ST.version ? ' selected' : '') + '>Версия ' + (i + 1)
-        + (i && id === stLatestVersion() ? ' · новая' : '') + '</option>';
-    }).join('') + '</select>';
+function stVersionOptions(selected) {
+  return [''].concat(ST.versions).map(function (id) {
+    return '<option value="' + stEsc(id) + '"' + (id === selected ? ' selected' : '') + '>' + stEsc(stVersionLabel(id))
+      + (id && id === stLatestVersion() ? ' · последняя' : '') + '</option>';
+  }).join('');
+}
+
+function stVersionSelect(download) {
+  return '<select class="st-version" ' + (download ? 'id="stDlVersion" aria-label="Версия для скачивания"' : 'aria-label="Версия съёмки"')
+    + ' title="' + stEsc(stVersionLabel()) + '"' + (ST.versions.length ? '' : ' disabled') + '>' + stVersionOptions(ST.version) + '</select>';
 }
 
 function stVersionBar() {
   var bar = document.getElementById('stVersions');
   if (!bar) return;
-  bar.hidden = App.trayTab === 'ref' || !App.photos.some(function (p) { return p.fid; }) || (!ST.versions.length && ST.role !== 'owner');
+  bar.hidden = App.trayTab === 'ref' || !App.photos.some(function (p) { return p.fid; }) || (!stShowVersions() && ST.role !== 'owner');
+  bar.classList.toggle('st-named', !!Object.keys(ST.versionNames).length);
   if (!bar.hidden) bar.innerHTML = stVersionSelect()
-    + (ST.role === 'owner' ? '<button data-st="version" title="Загрузить новую обработку по именам файлов">+ Импорт версии</button>' : '');
+    + (ST.role === 'owner' ? '<button data-st="rename-version" title="Изменить название версии" aria-label="Изменить название версии">'
+      + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">'
+      + '<path d="M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4"/></svg></button>'
+      + '<button data-st="version" title="Загрузить новую обработку по именам файлов">+ Импорт версии</button>' : '');
+}
+
+function stVersionNameField(name) {
+  return '<label class="cb-lbl st-name-label" for="stVersionName">Название версии · необязательно</label>'
+    + '<input class="st-input" type="text" id="stVersionName" maxlength="48" placeholder="Например, Тёплая обработка" value="' + stEsc(name) + '">';
+}
+
+function stVersionRename() {
+  if (ST.role !== 'owner' || !ST.pid || ST.uploading) return;
+  var id = ST.version, pid = ST.pid;
+  var panel = stModal('<h2>Версия ' + (ST.versions.indexOf(id) + 2) + '</h2>'
+    + '<form id="stRename">' + stVersionNameField(ST.versionNames[id || 'base'] || '')
+    + '<p class="st-note">Название увидят все, у кого есть ссылка. Оставьте поле пустым, чтобы сохранить только номер.</p>'
+    + '<div class="st-err" role="alert"></div><div class="st-row st-foot"><button type="button" data-st="close">Отмена</button>'
+    + '<button class="cb-primary" type="submit">Сохранить</button></div></form>');
+  var form = panel.querySelector('#stRename'), input = form.querySelector('input'), save = form.querySelector('[type=submit]');
+  input.select();
+  form.onsubmit = async function (event) {
+    event.preventDefault();
+    if (save.disabled) return;
+    save.disabled = true;
+    try {
+      var d = await stCallOk('upload', { pid: pid, op: 'rename', version: id, name: input.value.trim() });
+      if (pid !== ST.pid) return;
+      stSyncVersions(d);
+      if (form.isConnected) stModalClose();
+      cbToast('Сохранено · ' + stVersionLabel(id));
+    } catch (e) {
+      form.querySelector('.st-err').textContent = e.message;
+      save.disabled = false;
+    }
+  };
 }
 
 function stRenderPhotos() {
@@ -579,7 +633,7 @@ function stStartPoll() {
     stCall('state', null, { pid: pid }).then(function (r) {
       if (r.status !== 200 || pid !== ST.pid || App.dirty || ST.saving || ST.uploading || ST.switching) return;
       var s = r.data.state;
-      stSyncVersions(r.data.versions);
+      stSyncVersions(r.data);
       var stale = Date.now() - ST.mediaAt > 5 * 3600 * 1000;
       if (+s.rev === ST.rev && !stale) return;
       var old = ST.media, media = stale ? {} : old;
@@ -763,6 +817,7 @@ function stVersionOpen() {
   if (!photos.length) { cbToast('Сначала загрузите кадры первой версии'); return; }
   var base = stLatestVersion(), num = ST.versions.length + 2;
   var panel = stModal('<div id="stImport"><div class="cb-eyebrow">ИМПОРТ ВЕРСИИ</div><h2>Версия ' + num + '</h2>'
+    + stVersionNameField('')
     + '<p class="st-note">Выберите новую обработку с теми же именами файлов и расширениями. Остальные кадры останутся из версии ' + (num - 1) + '. Все предыдущие версии сохранятся.</p>'
     + '<input type="file" id="stVersionInput" accept="image/*" multiple hidden>'
     + '<button class="st-drop" id="stVersionPick">Выбрать файлы<span>или перетащить их сюда</span></button>'
@@ -796,11 +851,11 @@ function stVersionOpen() {
       + (matches.length ? '<details><summary>Проверить имена</summary><div class="st-file-list">' + matches.map(function (m) { return stEsc(m.photo.name); }).join('<br>') + '</div></details>'
         + '<p class="st-note">После загрузки клиент увидит версию ' + num + ' по прежней ссылке.</p>' : '<p class="st-note">Нет совпадений. Выберите другие файлы.</p>');
     publish.disabled = !matches.length;
-    publish.onclick = function () { stUploadVersion(matches, base); };
+    publish.onclick = function () { stUploadVersion(matches, base, panel.querySelector('#stVersionName').value.trim()); };
   }
 }
 
-async function stUploadVersion(matches, base) {
+async function stUploadVersion(matches, base, name) {
   if (ST.role !== 'owner' || ST.uploading || !matches.length) return;
   var pid = ST.pid, files = [], next = 0, error;
   var total = matches.reduce(function (n, m) { return n + m.file.size; }, 0), sent = 0;
@@ -832,10 +887,10 @@ async function stUploadVersion(matches, base) {
     await Promise.all([worker(), worker(), worker()]);
     if (error) throw error;
     cbBusyShow('Проверяю оригиналы и превью…', 1);
-    var result = await stCallOk('upload', { pid: pid, op: 'publish', version: id, base: base, files: files });
-    stSyncVersions(result.versions);
+    var result = await stCallOk('upload', { pid: pid, op: 'publish', version: id, name: name, base: base, files: files });
+    stSyncVersions(result);
     await stSwitchVersion(id);
-    stLog('загрузил(а) версию ' + (ST.versions.indexOf(id) + 2) + ' · обновлено кадров ' + files.length);
+    stLog('импорт · ' + stVersionLabel(id) + ' · обновлено кадров ' + files.length);
     cbMarkDirty(); stSave();
     if (ST.version === id) cbToast(stVersionLabel() + ' · обновлено кадров ' + files.length);
   } catch (e) {
@@ -933,6 +988,9 @@ function stExt(name) { var m = /\.[A-Za-z0-9]{1,6}$/.exec(name || ''); return m 
 /** Список файлов архива по галкам: scope all|selection, folders, rename. */
 function stEntries(opts) {
   var out = [], used = {};
+  function fileSize(p) {
+    return opts.sizes ? (opts.sizes[p.fid] || p.size) : cbPhotoView(p).size;
+  }
   var uniq = function (path) {
     var p = path, n = 2, dot = path.lastIndexOf('.');
     while (used[p.toLowerCase()]) { p = dot > 0 ? path.slice(0, dot) + ' (' + n + ')' + path.slice(dot) : path + ' (' + n + ')'; n++; }
@@ -940,7 +998,7 @@ function stEntries(opts) {
     return p;
   };
   if (opts.scope === 'all') {
-    App.photos.slice().sort(cbPhotoCompare).forEach(function (p) { if (p.fid) out.push({ fid: p.fid, name: uniq(stSafe(p.name)), size: cbPhotoView(p).size }); });
+    App.photos.slice().sort(cbPhotoCompare).forEach(function (p) { if (p.fid) out.push({ fid: p.fid, name: uniq(stSafe(p.name)), size: fileSize(p) }); });
     return out;
   }
   var groups = [], names = {};
@@ -957,7 +1015,7 @@ function stEntries(opts) {
     }
     g.photos.forEach(function (p, k) {
       var file = opts.rename ? folder + '_' + (k + 1) + stExt(p.name) : stSafe(p.name);
-      out.push({ fid: p.fid, name: uniq(opts.folders ? folder + '/' + file : file), size: cbPhotoView(p).size });
+      out.push({ fid: p.fid, name: uniq(opts.folders ? folder + '/' + file : file), size: fileSize(p) });
     });
   });
   return out;
@@ -969,7 +1027,7 @@ function stRefresh() {
   if (App.dirty && ST.mode === 'edit') return stSave();
   return stCallOk('state', null, { pid: ST.pid }).then(function (d) {
     var s = d.state;
-    stSyncVersions(d.versions);
+    stSyncVersions(d);
     if (+s.rev === ST.rev || App.dirty) return;
     return stLoadMedia(s.photos).then(function () {
       ST.rev = +s.rev; ST.base = stClone(s);
@@ -987,12 +1045,12 @@ function stDownloadOpen() {
 function stDownloadModal() {
   var o = { scope: stGet('st_dl_scope', 'selection'), folders: stGet('st_dl_folders', '1') === '1', rename: stGet('st_dl_rename', '0') === '1', notes: stGet('st_dl_notes', '1') === '1' };
   var nCom = App.cards.filter(function (c) { return (c.comments || []).length && stCardPhotos(c).length; }).length;
-  var sel = stEntries({ scope: 'selection', folders: true, rename: false }), all = stEntries({ scope: 'all' });
-  var sz = function (list) { return list.reduce(function (s, e) { return s + (e.size || 0); }, 0); };
-  stModal('<div class="cb-eyebrow">СКАЧАТЬ · ' + stEsc(App.projectName) + '</div><h2>Что скачать' + (ST.versions.length ? ' · ' + stVersionLabel() : '') + '</h2>'
+  stModal('<div class="cb-eyebrow">СКАЧАТЬ · ' + stEsc(App.projectName) + '</div><h2>Что скачать</h2>'
+    + (stShowVersions() ? '<label class="cb-lbl st-name-label" for="stDlVersion">Версия для скачивания</label>' + stVersionSelect(true)
+      + '<div class="st-err" id="stDlError" role="alert"></div>' : '')
     + '<p class="st-note">В ZIP попадут исходные файлы без поворотов из галереи.</p>'
-    + '<label class="cb-check"><input type="radio" name="stScope" value="selection"' + (o.scope !== 'all' ? ' checked' : '') + '> Отбор — кадры в карточках <span class="cb-check-note">' + sel.length + ' · ' + stSize(sz(sel)) + '</span></label>'
-    + '<label class="cb-check"><input type="radio" name="stScope" value="all"' + (o.scope === 'all' ? ' checked' : '') + '> Все кадры съёмки <span class="cb-check-note">' + all.length + ' · ' + stSize(sz(all)) + '</span></label>'
+    + '<label class="cb-check"><input type="radio" name="stScope" value="selection"' + (o.scope !== 'all' ? ' checked' : '') + '> Отбор — кадры в карточках <span class="cb-check-note" id="stDlSelection"></span></label>'
+    + '<label class="cb-check"><input type="radio" name="stScope" value="all"' + (o.scope === 'all' ? ' checked' : '') + '> Все кадры съёмки <span class="cb-check-note" id="stDlAll"></span></label>'
     + '<div class="cb-lbl">Как разложить</div>'
     + '<label class="cb-check st-sel-only"><input type="checkbox" id="stDlFolders"' + (o.folders ? ' checked' : '') + '> Папками — по папке на карточку с её названием</label>'
     + '<label class="cb-check st-sel-only"><input type="checkbox" id="stDlRename"' + (o.rename ? ' checked' : '') + '> Переименовать файлы: <span class="cb-mono">название карточки_позиция</span></label>'
@@ -1000,13 +1058,52 @@ function stDownloadModal() {
     + '<div class="st-note st-small" id="stDlExample"></div>'
     + '<div class="st-row"><button class="cb-primary" data-st="dl-go">Скачать архив</button></div>'
     + '<div class="st-note st-small">Архив собирается в облаке, ссылка на него живёт 3 дня.</div>', { wide: false });
+  stDownloadCounts();
   stDownloadSync();
+}
+
+function stDownloadCounts(sizes) {
+  function describe(scope) {
+    var list = stEntries({ scope: scope, folders: true, sizes: sizes });
+    var bytes = list.reduce(function (n, e) { return n + (e.size || 0); }, 0);
+    return list.length + ' · ' + (bytes ? stSize(bytes) : '0 КБ');
+  }
+  document.getElementById('stDlSelection').textContent = describe('selection');
+  document.getElementById('stDlAll').textContent = describe('all');
+}
+
+/* Выбор в окне скачивания касается только этого ZIP. Для другой обработки
+   запрашиваем размеры замен, оставляя галерею и кэш её превью как есть. */
+async function stDownloadVersionChanged(select) {
+  var id = select.value;
+  var button = document.querySelector('#stModalPanel [data-st=dl-go]');
+  var error = document.getElementById('stDlError');
+  select.title = stVersionLabel(id);
+  error.textContent = '';
+  button.disabled = true;
+  document.getElementById('stDlSelection').textContent = '…';
+  document.getElementById('stDlAll').textContent = '…';
+  try {
+    var sizes;
+    if (id !== ST.version) {
+      sizes = id ? (await stCallOk('media', { pid: ST.pid, version: id, sizesOnly: true })).sizes : {};
+      if (!sizes) throw new Error('Не удалось получить размеры файлов');
+    }
+    if (!select.isConnected || select.value !== id) return;
+    select._sizes = sizes;
+    stDownloadCounts(sizes);
+    button.disabled = false;
+  } catch (e) {
+    if (select.isConnected && select.value === id) error.textContent = e.message + '. Выберите версию ещё раз.';
+  }
 }
 
 function stDownloadOpts() {
   var scope = (document.querySelector('input[name=stScope]:checked') || {}).value || 'selection';
   var nt = document.getElementById('stDlNotes');
-  return { scope: scope, folders: document.getElementById('stDlFolders').checked, rename: document.getElementById('stDlRename').checked, notes: nt ? nt.checked : false };
+  var v = document.getElementById('stDlVersion');
+  return { scope: scope, version: v ? v.value : ST.version, sizes: v && v._sizes,
+    folders: document.getElementById('stDlFolders').checked, rename: document.getElementById('stDlRename').checked, notes: nt ? nt.checked : false };
 }
 
 function stDownloadSync() {
@@ -1019,6 +1116,14 @@ function stDownloadSync() {
   document.getElementById('stDlExample').innerHTML = ex.length ? 'Например: <span class="cb-mono">' + ex.join('<br>') + '</span>' : 'В отборе пока нет кадров.';
 }
 
+/* Оставляем место для номера и названия обработки даже у длинных имён съёмок. */
+function stArchiveName(project, label, scope) {
+  var suffix = (label ? ' — ' + stSafe(label) : '') + (scope === 'all' ? ' — все кадры' : ' — отбор');
+  var chars = Array.from(stSafe(project)), utf8 = new TextEncoder();
+  while (chars.length > 1 && utf8.encode(chars.join('') + suffix + '.zip').length > 250) chars.pop();
+  return chars.join('').trim() + suffix;
+}
+
 function stDownloadGo() {
   var o = stDownloadOpts();
   stSet('st_dl_scope', o.scope); stSet('st_dl_folders', o.folders ? '1' : '0'); stSet('st_dl_rename', o.rename ? '1' : '0');
@@ -1029,8 +1134,9 @@ function stDownloadGo() {
   var total = entries.reduce(function (s, e) { return s + (e.size || 0); }, 0);
   /* куски архива по ~600 МБ: каждый вызов прослойки укладывается в её время */
   var PART = 600 * 1024 * 1024, parts = [];
-  var version = ST.version;
-  var zipName = stSafe(App.projectName) + (ST.versions.length ? ' — ' + stVersionLabel() : '') + (o.scope === 'all' ? ' — все кадры' : ' — отбор');
+  var version = o.version;
+  var label = stShowVersions() ? stVersionLabel(version) : '';
+  var zipName = stArchiveName(App.projectName, label, o.scope);
   var z, etags = [], prev = [], offset = 0, doneBytes = 0;
   cbBusyShow('Собираю архив: ' + entries.length + ' файлов, ' + stSize(total), 0.02);
   var flush = (App.dirty && ST.mode === 'edit') ? stSave() : Promise.resolve();
@@ -1069,8 +1175,8 @@ function stDownloadGo() {
     var a = document.createElement('a');
     a.href = r.url; a.rel = 'noopener';
     document.body.appendChild(a); a.click(); a.remove();
-    if (ST.mode === 'edit') { stLog('скачал(а) ' + (o.scope === 'all' ? 'все кадры' : 'отбор') + ': ' + entries.length); cbMarkDirty(); }
-    stModal('<h2>Архив готов</h2><div class="st-note">' + entries.length + ' файлов, ' + stSize(total) + '. Скачивание должно было начаться само.</div>'
+    if (ST.mode === 'edit') { stLog('скачал(а) ' + (o.scope === 'all' ? 'все кадры' : 'отбор') + (label ? ' — ' + label : '') + ' · ' + entries.length); cbMarkDirty(); }
+    stModal('<h2>Архив готов</h2><div class="st-note st-zip-name">' + stEsc(zipName) + '.zip</div><div class="st-note">' + entries.length + ' файлов, ' + stSize(total) + '. Скачивание должно было начаться само.</div>'
       + '<div class="st-row"><a class="st-btnlink cb-primary" href="' + stEsc(r.url) + '">Скачать ещё раз</a></div>'
       + '<div class="st-note st-small">Ссылка на этот архив действует до ' + stTime(r.expires) + '.</div>');
   }).catch(function (e) {
@@ -1141,7 +1247,7 @@ function stRenderViewer() {
   var v = document.getElementById('stViewer');
   var html = '<div class="st-v-head"><div><div class="cb-logo-word">CONTENT PULSE</div><div class="st-v-name">' + stEsc(App.projectName) + '</div></div>'
     + '<span class="cb-spacer"></span><span class="st-status cb-mono"></span>'
-    + (ST.versions.length ? stVersionSelect() : '')
+    + (stShowVersions() ? stVersionSelect() : '')
     + '<button class="cb-primary" data-st="download">Скачать</button></div>'
     + '<div class="st-note st-v-note">Скачать можно все кадры или отбор по карточкам' + (ST.versions.length ? ' из выбранной версии' : '') + '.</div>';
   var any = false;
@@ -1332,7 +1438,7 @@ function stLbShow() {
   img.dataset.turn = v.turn;
   img.dataset.fid = p.fid || '';
   document.getElementById('stLbName').textContent = p.name;
-  document.getElementById('stLbVersions').innerHTML = ST.versions.length && p.fid ? stVersionSelect() : '';
+  document.getElementById('stLbVersions').innerHTML = stShowVersions() && p.fid ? stVersionSelect() : '';
   document.getElementById('stLbCount').textContent = (ST.lb.i + 1) + ' / ' + ST.lb.list.length;
   document.getElementById('stLbStar').textContent = p.star ? '★' : '';
   document.getElementById('stLbStar').title = p.star ? 'Отметил(а) ' + (p.star.by || '') + ' ' + stTime(p.star.at) : '';
@@ -1660,6 +1766,7 @@ document.addEventListener('click', function (e) {
   else if (act === 'rotate') stRotate(t);
   else if (act === 'turn') stTurn(t.closest('.cb-thumb').getAttribute('data-pid'));
   else if (act === 'version') stVersionOpen();
+  else if (act === 'rename-version') stVersionRename();
   else if (act === 'upload') document.getElementById('stFileInput').click();
   else if (act === 'download') stDownloadOpen();
   else if (act === 'dl-go') stDownloadGo();
@@ -1672,6 +1779,7 @@ document.addEventListener('click', function (e) {
 });
 
 document.addEventListener('change', function (e) {
+  if (e.target.id === 'stDlVersion') return stDownloadVersionChanged(e.target);
   if (e.target.matches('select.st-version')) stSwitchVersion(e.target.value);
   if (e.target.name === 'stScope' || e.target.id === 'stDlFolders' || e.target.id === 'stDlRename' || e.target.id === 'stDlNotes') stDownloadSync();
 });

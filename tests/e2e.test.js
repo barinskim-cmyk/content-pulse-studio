@@ -192,6 +192,10 @@ function serve(proxy) {
     async function download(page, opts) {
       await page.click('[data-st=download]:visible');
       await page.waitForSelector('[data-st=dl-go]');
+      if (opts.version !== undefined) {
+        await page.selectOption('#stDlVersion', { index: opts.version });
+        await page.waitForSelector('[data-st=dl-go]:enabled');
+      }
       await page.check('input[name=stScope][value=' + opts.scope + ']');
       if (opts.shot) await SHOT(page, opts.shot);
       if (opts.scope !== 'all') { await page.setChecked('#stDlFolders', opts.folders); await page.setChecked('#stDlRename', opts.rename); }
@@ -243,19 +247,31 @@ function serve(proxy) {
     await owner.evaluate(() => stSave());
     await waitSaved(owner);
     ok(stateOf(pid).photos.find((p) => p.id === first.id).turns.base === 1 && await owner.locator('#cbCards ' + fidImg).first().getAttribute('data-turn') === '1', 'повтор и сохранение поворота в карточке');
+    await owner.click('#stVersions [data-st=rename-version]');
+    await owner.fill('#stVersionName', 'Первый ЦК');
+    await owner.press('#stVersionName', 'Enter');
+    await owner.waitForSelector('#stModal.cb-open', { state: 'hidden' });
+    ok((await owner.textContent('#stVersions option')) === 'Версия 1 · Первый ЦК', 'первую версию можно подписать до импорта второй');
     await owner.click('#cbMenuFileBtn');
     await owner.click('#cbMenuFile [data-st=version]');
+    await owner.fill('#stVersionName', 'Второй ЦК');
     const replaced = png(620, 310, [180, 90, 50]);
     await dropFiles(owner, '#stVersionPick', [[first.name, replaced], [first.name, orig1]]);
     ok(await owner.isDisabled('#stPublish') && /повторяется/.test(await owner.textContent('#stMatch')), 'импорт с неоднозначными именами не запускается');
     await dropFiles(owner, '#stVersionPick', [['img_0001.PNG', replaced], ['чужой.png', orig1]]);
     ok(/К замене · 1/.test(await owner.textContent('#stMatch')) && /чужой.png/.test(await owner.textContent('#stMatch'))
-      && ![...s3.objects.keys()].some((k) => k.includes('/versions/')), 'до подтверждения только сверка имён, лишний кадр помечен');
+      && ![...s3.objects.keys()].some((k) => k.includes('/versions/') && !k.endsWith('/versions/names.json')), 'до подтверждения только сверка имён, лишний кадр помечен');
     await SHOT(owner, '9-version-import');
     await owner.click('#stPublish');
     await owner.waitForFunction(() => !ST.uploading);
     await waitSaved(owner);
     const vid = await owner.evaluate(() => ST.version);
+    ok((await owner.textContent('#stVersions option:checked')).includes('Версия 2 · Второй ЦК'), 'импорт с названием');
+    await owner.click('#stVersions [data-st=rename-version]');
+    ok(await owner.inputValue('#stVersionName') === 'Второй ЦК', 'карандаш показывает текущее название');
+    await owner.fill('#stVersionName', 'Теплее / финал');
+    await owner.click('#stRename button[type=submit]');
+    await owner.waitForSelector('#stModal.cb-open', { state: 'hidden' });
     ok(vid && s3.objects.get('projects/' + pid + '/versions/' + vid + '/o/' + first.name).equals(replaced)
       && s3.objects.get('projects/' + pid + '/o/' + first.fid).equals(orig1), 'новая обработка в соседней папке под тем же именем, исходник цел');
     const current = stateOf(pid);
@@ -289,6 +305,7 @@ function serve(proxy) {
     await client.reload();
     await client.waitForSelector('#stVersions select');
     ok(await client.inputValue('#stVersions select') === vid && !await client.locator('[data-st=version]').count(), 'клиент сразу видит последнюю обработку без доступа к импорту');
+    ok(!await client.locator('[data-st=rename-version]').count() && (await client.textContent('#stVersions option:checked')).includes('Теплее / финал'), 'по клиентской ссылке видно название, без карандаша');
     await chooseVersion(client, 0);
     await ret.reload();
     await ret.waitForSelector('#stViewer select');
@@ -297,9 +314,19 @@ function serve(proxy) {
     const zipPhoto = (z) => execFileSync('unzip', ['-p', z.file, first.name]);
     z = await download(ret, { scope: 'all' });
     ok(z.suggested.includes('Версия 2') && zipPhoto(z).equals(replaced), 'ZIP с новой обработкой и исходным именем файла');
+    ok(z.suggested.includes('Версия 2 · Теплее _ финал'), 'название обработки в имени ZIP, разделитель пути заменён');
+    const longName = await ret.evaluate(() => stArchiveName('Съёмка '.repeat(24), stVersionLabel(), 'all'));
+    ok(Buffer.byteLength(longName + '.zip') <= 250 && longName.endsWith('Версия 2 · Теплее _ финал — все кадры'), 'на длинном названии съёмки версия не обрезается');
+    z = await download(ret, { scope: 'all', version: 0, shot: '11-download-version' });
+    ok(z.suggested.includes('Версия 1 · Первый ЦК') && zipPhoto(z).equals(orig1) && (await ret.inputValue('#stViewer select')) === vid,
+      'из версии 2 скачали первую, выбор просмотрщика сохранился');
     await chooseVersion(ret, 0);
     z = await download(ret, { scope: 'all' });
     ok(z.suggested.includes('Версия 1') && zipPhoto(z).equals(orig1), 'ZIP первой версии содержит прежний оригинал');
+    z = await download(client, { scope: 'selection', version: 1, folders: false, rename: false });
+    ok(z.suggested.includes('Версия 2 · Теплее _ финал') && zipPhoto(z).equals(replaced) && await client.inputValue('#stVersions select') === '',
+      'клиент скачал отбор второй версии, не переключая галерею');
+    await waitSaved(client);
     await chooseVersion(owner, 1);
     await owner.click('#stVersions [data-st=version]');
     await owner.setInputFiles('#stVersionInput', { name: first.name, mimeType: 'image/png', buffer: Buffer.from('broken') });
