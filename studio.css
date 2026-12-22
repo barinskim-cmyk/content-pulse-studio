@@ -130,6 +130,7 @@ body:has(.st-lb.st-open) #cbToast { z-index: 910; }
 #stVersions:not([hidden]) { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 8px; }
 #stVersions > * { min-width: 0; font-size: 11px; }
 #stVersions select { flex: 1 1 90px; }
+#stVersions .st-only-version { flex: 1 0 100%; margin: 0; }
 #stVersions.st-named [data-st="version"] { flex: 1 0 100%; }
 #stVersions [data-st="rename-version"] { display: grid; place-items: center; padding: 5px 7px; }
 .st-name-label { display: block; color: #aaa59e; }

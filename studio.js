@@ -18,7 +18,7 @@
    Префикс функций — st*. Без фреймворков, как Cardboard.
    ============================================================ */
 
-var ST_VERSION = '0.4.1';
+var ST_VERSION = '0.4.2';
 var ST_PROXY = 'https://functions.yandexcloud.net/d4e00ctqnc5ki2n86c7c';
 if (/^(localhost|127\.0\.0\.1)$/.test(location.hostname) && window.ST_PROXY_OVERRIDE) ST_PROXY = window.ST_PROXY_OVERRIDE;
 
@@ -399,7 +399,8 @@ function stVersionBar() {
     + (ST.role === 'owner' ? '<button data-st="rename-version" title="Изменить название версии" aria-label="Изменить название версии">'
       + '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" aria-hidden="true">'
       + '<path d="M4 16 17 3l4 4L8 20l-5 1zM14 6l4 4"/></svg></button>'
-      + '<button data-st="version" title="Загрузить новую обработку по именам файлов">+ Импорт версии</button>' : '');
+    + '<button data-st="version" title="Загрузить новую обработку по именам файлов">+ Импорт версии</button>'
+    + (!ST.versions.length ? '<span class="st-note st-only-version">Выбор появится после загрузки версии 2.</span>' : '') : '');
 }
 
 function stVersionNameField(name) {
@@ -731,30 +732,60 @@ function stPreview(file) {
   });
 }
 
-function stPut(url, body) {
-  return fetch(url, { method: 'PUT', body: body }).then(function (r) {
-    if (!r.ok) throw new Error('хранилище ответило ' + r.status);
+function stPut(url, body, signal) {
+  return fetch(url, { method: 'PUT', body: body, signal: signal }).then(function (r) {
+    if (!r.ok) throw Object.assign(new Error('хранилище ответило ' + r.status), { status: r.status });
     return (r.headers.get('ETag') || '').replace(/"/g, '');
   });
 }
 
+/* Повторяем только операции с тем же результатом. Для части файла
+   сохраняем uploadId и номер части, чтобы не отправлять предыдущие заново. */
+async function stVersionRetry(send) {
+  for (var n = 0; ; n++) {
+    try { return await send(); }
+    catch (e) {
+      if (n >= 3 || (e.status && e.status < 500 && e.status !== 408 && e.status !== 429)) throw e;
+      await new Promise(function (resolve) { setTimeout(resolve, 750 * Math.pow(2, n)); });
+    }
+  }
+}
+
+async function stDraftHash(file) {
+  if (!window.crypto.subtle || file.size > 128 * 1024 * 1024) return;
+  var hash = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  return Array.from(new Uint8Array(hash), function (b) { return b.toString(16).padStart(2, '0'); }).join('');
+}
+
 /** Обычный импорт и версии разделяют только передачу одного файла. */
-async function stSendPhoto(f, pv, fid, onBytes, version, name) {
+async function stSendPhoto(f, pv, fid, onBytes, version, name, draft) {
   var pid = ST.pid;
-  var d = await stCallOk('upload', { pid: pid, op: 'start', version: version,
-    files: [{ fid: fid, name: name, size: f.size, type: f.type || 'image/jpeg' }] });
+  var file = { fid: fid, name: name, size: f.size, type: f.type || 'image/jpeg' };
+  if (draft) file.sha256 = await stDraftHash(f).catch(function () {});
+  function start() { return stCallOk('upload', { pid: pid, op: 'start', version: version, draft: draft, files: [file] }); }
+  var d = await (version ? stVersionRetry(start) : start());
   var u = d.files[0];
+  function put(url, body) {
+    if (!version) return stPut(url, body);
+    return stVersionRetry(async function () {
+      var ctrl = new AbortController();
+      var timer = setTimeout(function () { ctrl.abort(); }, 180000);
+      try { return await stPut(url, body, ctrl.signal); }
+      finally { clearTimeout(timer); }
+    });
+  }
   async function original() {
-    if (u.put) { await stPut(u.put, f); onBytes(f.size); return; }
+    if (u.reused) { onBytes(f.size); return; }
+    if (u.put) { await put(u.put, f); onBytes(f.size); return; }
     var etags = [];
     for (var i = 0; i < u.parts.length; i++) {
       var part = f.slice(i * u.partSize, (i + 1) * u.partSize);
-      etags.push(await stPut(u.parts[i], part));
+      etags.push(await put(u.parts[i], part));
       onBytes(part.size);
     }
     await stCallOk('upload', { pid: pid, op: 'done', version: version, fid: fid, name: name, uploadId: u.uploadId, etags: etags });
   }
-  var results = await Promise.allSettled([original(), pv.blob && stPut(u.preview, pv.blob)]);
+  var results = await Promise.allSettled([original(), pv.blob && put(u.preview, pv.blob)]);
   results.forEach(function (r) { if (r.status === 'rejected') throw r.reason; });
 }
 
@@ -818,7 +849,8 @@ function stVersionOpen() {
   var base = stLatestVersion(), num = ST.versions.length + 2;
   var panel = stModal('<div id="stImport"><div class="cb-eyebrow">ИМПОРТ ВЕРСИИ</div><h2>Версия ' + num + '</h2>'
     + stVersionNameField('')
-    + '<p class="st-note">Выберите новую обработку с теми же именами файлов и расширениями. Остальные кадры останутся из версии ' + (num - 1) + '. Все предыдущие версии сохранятся.</p>'
+    + '<p class="st-note">Выберите новую обработку с теми же именами и расширениями. Остальные кадры останутся из версии ' + (num - 1) + '.</p>'
+    + '<p class="st-note">Если загрузка прервалась, выберите тот же набор целиком. Studio сверит файлы и использует уже переданные оригиналы.</p>'
     + '<input type="file" id="stVersionInput" accept="image/*" multiple hidden>'
     + '<button class="st-drop" id="stVersionPick">Выбрать файлы<span>или перетащить их сюда</span></button>'
     + '<div id="stMatch" aria-live="polite"></div><div class="st-row st-foot"><button data-st="close">Отмена</button>'
@@ -845,7 +877,7 @@ function stVersionOpen() {
         else matches.push({ file: f, photo: g.photos[0] });
       });
     });
-    panel.querySelector('#stMatch').innerHTML = '<div class="st-row">К замене · ' + matches.length
+    panel.querySelector('#stMatch').innerHTML = '<div class="st-note">Выбрано файлов · ' + files.length + ' · В съёмке · ' + photos.length + '</div><div class="st-row">К замене · ' + matches.length
       + '<span class="st-note">Без изменений · ' + (photos.length - matches.length) + '</span></div>'
       + (skipped.length ? '<div class="st-err">Будут пропущены · ' + skipped.length + '<div class="st-file-list">' + skipped.map(stEsc).join('<br>') + '</div></div>' : '')
       + (matches.length ? '<details><summary>Проверить имена</summary><div class="st-file-list">' + matches.map(function (m) { return stEsc(m.photo.name); }).join('<br>') + '</div></details>'
@@ -855,47 +887,79 @@ function stVersionOpen() {
   }
 }
 
-async function stUploadVersion(matches, base, name) {
+async function stUploadVersion(matches, base, name, job) {
   if (ST.role !== 'owner' || ST.uploading || !matches.length) return;
-  var pid = ST.pid, files = [], next = 0, error;
-  var total = matches.reduce(function (n, m) { return n + m.file.size; }, 0), sent = 0;
+  job = job || { pid: ST.pid, files: new Map() };
+  if (job.pid !== ST.pid) return;
+  var pid = job.pid, next = 0, error;
+  var todo = matches.filter(function (m) { return !job.files.has(m.photo.fid); });
+  var total = matches.reduce(function (n, m) { return n + m.file.size; }, 0);
+  var sent = total - todo.reduce(function (n, m) { return n + m.file.size; }, 0);
   ST.uploading = true;
   stModalClose();
   cbBusyShow('Проверяю версию…', 0);
   try {
     if (ST.saving || App.dirty) await stSave();
     if (App.dirty) throw new Error('Сначала сохраните съёмку');
-    var prepared = await stCallOk('upload', { pid: pid, op: 'prepare', base: base });
-    var id = prepared.version;
-    if (!id) throw new Error('Сервер не выдал номер версии');
+    if (!job.id) {
+      var selected = matches.map(function (m) { return { fid: m.photo.fid, name: m.photo.name, size: m.file.size }; });
+      var prepared = await stVersionRetry(function () {
+        return stCallOk('upload', { pid: pid, op: 'prepare', base: base, files: selected });
+      });
+      job.id = prepared.version;
+      if (!job.id) throw new Error('Сервер не выдал номер версии');
+      job.draft = prepared.draft;
+    }
+    var id = job.id;
     function progress(bytes) {
       sent += bytes;
-      cbBusyShow('Новая версия · ' + files.length + ' из ' + matches.length + ' · ' + stSize(sent) + ' из ' + stSize(total), sent / total);
+      cbBusyShow('Новая версия · ' + job.files.size + ' из ' + matches.length + ' · ' + stSize(sent) + ' из ' + stSize(total), sent / total);
     }
+    progress(0);
     async function worker() {
-      while (!error && next < matches.length) {
-        var m = matches[next++], p = m.photo, f = m.file;
+      while (!error && next < todo.length) {
+        var m = todo[next++], p = m.photo, f = m.file;
         try {
           var [pv, crc] = await Promise.all([stPreview(f), stCrcFile(f)]);
           if (!pv.blob) throw new Error('не удалось прочитать изображение');
-          await stSendPhoto(f, pv, p.fid, progress, id, p.name);
-          files.push({ fid: p.fid, name: p.name, size: f.size, crc: crc, w: pv.w, h: pv.h });
+          var draft = job.draft && job.draft.fids.includes(p.fid) ? job.draft.id : undefined;
+          await stSendPhoto(f, pv, p.fid, progress, id, p.name, draft);
+          job.files.set(p.fid, { fid: p.fid, name: p.name, size: f.size, crc: crc, w: pv.w, h: pv.h });
           progress(0);
-        } catch (e) { error = new Error(f.name + ' — ' + e.message); }
+        } catch (e) { error = error || Object.assign(new Error(f.name + ' — ' + e.message), { status: e.status }); }
       }
     }
-    await Promise.all([worker(), worker(), worker()]);
+    await Promise.all([worker(), worker()]);
     if (error) throw error;
+    var files = Array.from(job.files.values());
+    if (files.length !== matches.length) throw new Error('Переданы не все кадры');
     cbBusyShow('Проверяю оригиналы и превью…', 1);
-    var result = await stCallOk('upload', { pid: pid, op: 'publish', version: id, name: name, base: base, files: files });
+    var result;
+    try {
+      result = await stCallOk('upload', { pid: pid, op: 'publish', version: id, name: name, base: base, files: files });
+      if (!result.versions || !result.versions.includes(id)) throw new Error('Нет подтверждения публикации');
+    } catch (publishError) {
+      /* Ответ мог потеряться уже после записи индекса. */
+      result = await stCallOk('state', null, { pid: pid }).catch(function () { return null; });
+      if (!result || !result.versions.includes(id)) throw publishError;
+    }
     stSyncVersions(result);
     await stSwitchVersion(id);
     stLog('импорт · ' + stVersionLabel(id) + ' · обновлено кадров ' + files.length);
     cbMarkDirty(); stSave();
     if (ST.version === id) cbToast(stVersionLabel() + ' · обновлено кадров ' + files.length);
   } catch (e) {
-    stModal('<h2>Не удалось завершить импорт</h2><p class="st-err">' + stEsc(e.message) + '</p>'
-      + '<p class="st-note">Предыдущие версии сохранены. Обновите страницу, чтобы проверить список версий.</p>');
+    var retry = e.status !== 409 && e.status !== 400;
+    var panel = stModal('<div id="stImport"><h2>Импорт приостановлен</h2>'
+      + '<p>Загружено кадров · ' + job.files.size + ' из ' + matches.length + '</p>'
+      + '<p class="st-err">' + stEsc(e.message) + '</p>'
+      + '<p class="st-note">Предыдущие версии сохранены. ' + (retry
+        ? 'Можно продолжить с места остановки. Если закроете окно, снова выберите весь набор через «Импорт версии».'
+        : 'Откройте съёмку заново и проверьте список версий.') + '</p>'
+      + '<div class="st-row st-foot"><button data-st="close">Закрыть</button>'
+      + (retry ? '<button id="stResume" class="cb-primary">' + (job.files.size === matches.length ? 'Проверить публикацию' : 'Продолжить загрузку') + '</button>' : '')
+      + '</div></div>');
+    if (retry) panel.querySelector('#stResume').onclick = function () { stUploadVersion(matches, base, name, job); };
   } finally {
     ST.uploading = false;
     cbBusyHide();

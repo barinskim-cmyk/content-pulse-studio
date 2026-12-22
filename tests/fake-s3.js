@@ -33,7 +33,7 @@ function start() {
           if (delim && rest.indexOf(delim) !== -1) dirs.add(prefix + rest.slice(0, rest.indexOf(delim) + 1));
           else keys.push(k);
         });
-        return send(200, '<ListBucketResult><IsTruncated>false</IsTruncated>' + keys.map((k) => '<Contents><Key>' + xmlEsc(k) + '</Key></Contents>').join('')
+        return send(200, '<ListBucketResult><IsTruncated>false</IsTruncated>' + keys.map((k) => '<Contents><Key>' + xmlEsc(k) + '</Key><Size>' + objects.get(k).length + '</Size></Contents>').join('')
           + [...dirs].map((d) => '<CommonPrefixes><Prefix>' + xmlEsc(d) + '</Prefix></CommonPrefixes>').join('') + '</ListBucketResult>');
       }
       if (req.method === 'POST' && q.has('uploads')) {
@@ -55,6 +55,12 @@ function start() {
         uploads.delete(q.get('uploadId'));
         return send(200, '<CompleteMultipartUploadResult/>');
       }
+      if (req.method === 'PUT' && req.headers['x-amz-copy-source']) {
+        const from = decodeURIComponent(req.headers['x-amz-copy-source']).split('/').slice(2).join('/');
+        if (!objects.has(from) || req.headers['x-amz-copy-source-if-match'] !== '"x"') return send(412);
+        objects.set(key, Buffer.from(objects.get(from)));
+        return send(200, '<CopyObjectResult/>');
+      }
       if (req.method === 'PUT') { objects.set(key, body); return send(200, '', { ETag: '"x"' }); }
       if (req.method === 'GET') {
         if (!objects.has(key)) return send(404, '<Error>NoSuchKey</Error>');
@@ -65,7 +71,7 @@ function start() {
           return res.end(part);
         }
         const disp = q.get('response-content-disposition');
-        res.writeHead(200, Object.assign({ 'Content-Type': q.get('response-content-type') || 'application/octet-stream', 'Content-Length': objects.get(key).length }, cors, disp ? { 'Content-Disposition': disp } : {}));
+        res.writeHead(200, Object.assign({ 'Content-Type': q.get('response-content-type') || 'application/octet-stream', 'Content-Length': objects.get(key).length, ETag: '"x"' }, cors, disp ? { 'Content-Disposition': disp } : {}));
         return res.end(objects.get(key));
       }
       if (req.method === 'DELETE') { objects.delete(key); return send(204); }

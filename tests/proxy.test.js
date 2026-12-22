@@ -140,9 +140,17 @@ function httpReq(method, url, body) {
   ok((await call('upload', { ...start, files: [{ ...file, name: '../bad' }] }, O)).status === 400, 'имя не может быть путём');
   const put = (await call('upload', start, O)).data.files[0];
   await httpReq('PUT', put.put, data);
+  const restart = (await call('upload', { ...prepare, files: [file] }, O)).data;
+  ok(restart.draft?.id === version && restart.draft.fids.join() === file.fid, 'после обрыва найден оригинал без превью');
+  const resume = { ...start, version: restart.version, draft: restart.draft.id };
+  const sha256 = require('crypto').createHash('sha256').update(data).digest('hex');
+  ok((await call('upload', { ...resume, files: [{ ...file, sha256: '0'.repeat(64) }] }, O)).data.files[0].put, 'другой файл того же размера нужно загрузить заново');
+  const copy = (await call('upload', { ...resume, files: [{ ...file, sha256 }] }, O)).data.files[0];
+  ok(copy.reused && !copy.put && copy.preview && s3.objects.get('projects/' + pid + '/versions/' + restart.version + '/o/' + name).equals(data), 'подтверждённый оригинал скопирован в новую папку без повторной передачи');
   const publish = { pid, op: 'publish', base: '', version, files: [file], name: 'Теплее' };
   ok((await call('upload', publish, O)).status === 400 && !(await call('state', null, R, { pid })).data.versions.length, 'незаконченная версия не видна');
   await httpReq('PUT', put.preview, Buffer.from('preview v2'));
+  ok((await call('upload', { ...publish, files: [{ ...file, size: file.size + 1 }] }, O)).status === 400, 'обрезанный оригинал не публикуется');
   ok((await call('upload', publish, G)).status === 403 && (await call('upload', publish, R)).status === 403, 'публикация только для владельца');
   ok((await call('upload', { ...publish, files: [file, file] }, O)).status === 400, 'публикация с дублями отклонена');
   ok((await call('upload', { ...publish, files: [{ ...file, fid: 'f2' }] }, O)).status === 400, 'нельзя подменить кадр с другим именем');

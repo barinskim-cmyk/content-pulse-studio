@@ -44,6 +44,7 @@ const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS || 'https://barinskim-cmyk.
 
 const MAX_STATE = 3 * 1024 * 1024;          /* файл отбора — в пределах ответа функции */
 const UPLOAD_PART = +process.env.UPLOAD_PART || 64 * 1024 * 1024;   /* крупные оригиналы — частями по 64 МБ */
+const VERSION_PART = Math.min(UPLOAD_PART, 8 * 1024 * 1024);
 const ZIP_BUDGET_MS = 480000;               /* функция живёт 600 с — запас на завершение */
 const LINK_TTL = 3 * 24 * 3600;             /* ссылка на архив — 3 дня, как и сам архив */
 const MEDIA_TTL = 6 * 3600;                 /* ссылки на превью — 6 часов */
@@ -164,7 +165,7 @@ async function s3PutJson(key, obj) {
 
 /** Список ключей по префиксу (с разделителем — «папки» первого уровня). */
 async function s3List(prefix, delimiter) {
-  const keys = [], dirs = [];
+  const keys = [], dirs = [], sizes = new Map();
   let token = '';
   for (let guard = 0; guard < 100; guard++) {
     const q = { 'list-type': '2', prefix };
@@ -172,13 +173,19 @@ async function s3List(prefix, delimiter) {
     if (token) q['continuation-token'] = token;
     const r = await s3Call('GET', '', q);
     if (r.status !== 200) throw new Error('Хранилище не отдало список: HTTP ' + r.status);
-    (r.body.match(/<Key>[^<]*<\/Key>/g) || []).forEach((m) => keys.push(xmlText(m.slice(5, -6))));
+    for (const [block] of r.body.matchAll(/<Contents>[\s\S]*?<\/Contents>/g)) {
+      const k = /<Key>([^<]*)<\/Key>/.exec(block), size = /<Size>(\d+)<\/Size>/.exec(block);
+      if (!k) continue;
+      const key = xmlText(k[1]);
+      keys.push(key);
+      if (size) sizes.set(key, Number(size[1]));
+    }
     (r.body.match(/<CommonPrefixes>\s*<Prefix>[^<]*<\/Prefix>/g) || []).forEach((m) => dirs.push(xmlText(/<Prefix>([^<]*)</.exec(m)[1])));
     const t = /<NextContinuationToken>([^<]*)</.exec(r.body);
     if (!/<IsTruncated>true</.test(r.body) || !t) break;
     token = xmlText(t[1]);
   }
-  return { keys, dirs };
+  return { keys, dirs, sizes };
 }
 
 function xmlText(s) { return s.replace(/&lt;/g, '<').replace(/&gt;/g, '>').replace(/&quot;/g, '"').replace(/&apos;/g, "'").replace(/&amp;/g, '&'); }
@@ -200,12 +207,13 @@ function s3GetHead(key, bytes) {
 }
 
 /** Поток объекта из бакета: onChunk(buf) на каждый кусок; возвращает число байт. */
-function s3Stream(key, onChunk) {
+function s3Stream(key, onChunk, onHeaders) {
   const S = s3Conf();
   const signed = s3Sign('GET', key, {}, {});
   return new Promise((resolve, reject) => {
     const req = transport().request({ method: 'GET', hostname: S.hostname, port: S.port, path: signed.path, headers: signed.headers }, (r) => {
       if (r.statusCode !== 200) { r.resume(); reject(new Error('Хранилище не отдало кадр: HTTP ' + r.statusCode)); return; }
+      if (onHeaders) onHeaders(r.headers);
       let n = 0, chain = Promise.resolve();
       r.on('data', (c) => {
         n += c.length;
@@ -461,7 +469,9 @@ async function publishVersion(pid, req) {
     if (![f.w, f.h, f.size].every((n) => Number.isSafeInteger(n) && n > 0) || f.crc !== (f.crc >>> 0)) return fail(400, 'Неверные данные кадра');
     const file = { version: id, name: p.name, w: f.w, h: f.h, size: f.size, crc: f.crc };
     const paths = photoKeys(pid, p.fid, file);
-    if (!keys.has(paths.orig) || !keys.has(paths.preview)) return fail(400, 'Не загрузился оригинал или превью ' + p.name);
+    if (!keys.has(paths.orig) || !keys.has(paths.preview) || uploaded.sizes.get(paths.orig) !== f.size || !uploaded.sizes.get(paths.preview)) {
+      return fail(400, 'Не загрузился оригинал или превью ' + p.name);
+    }
     seen.add(p.fid);
     files[p.fid] = file;
   }
@@ -473,6 +483,39 @@ async function publishVersion(pid, req) {
   return ok({ versions, versionNames: visibleNames(versions, names) });
 }
 
+/* Проверяем только недавние незавершённые попытки после последней публикации.
+   Подсказка по имени и размеру экономит чтение больших файлов. Для переноса
+   оригинала требуется отдельная проверка содержимого. */
+async function findDraft(pid, base, files) {
+  const root = P(pid) + 'versions/';
+  const { dirs } = await s3List(root, '/');
+  const ids = dirs.map((d) => d.slice(root.length, -1)).filter((id) => VERSION_RE.test(id) && id > base).sort().reverse();
+  let best = null;
+  for (const id of ids.slice(0, 3)) {
+    const prefix = versionPrefix(pid, id) + 'o/';
+    const { sizes } = await s3List(prefix);
+    const fids = files.filter((f) => f && validName(f.name) && f.size > 0 && sizes.get(prefix + f.name) === f.size).map((f) => f.fid);
+    if (fids.length > (best ? best.fids.length : 0)) best = { id, fids };
+    if (fids.length === files.length) break;
+  }
+  return best;
+}
+
+/* Не меняем старую папку. Берём только идентичный оригинал, а превью
+   браузер создаёт заново по выбранному файлу. При сбое доступна обычная загрузка. */
+async function copyDraftOriginal(pid, draft, file, target) {
+  const key = versionPrefix(pid, draft) + 'o/' + file.name;
+  if (key === target || !/^[a-f0-9]{64}$/.test(file.sha256 || '')) return false;
+  const hash = crypto.createHash('sha256');
+  let etag;
+  const size = await s3Stream(key, (chunk) => { hash.update(chunk); }, (headers) => { etag = headers.etag; });
+  if (!etag || size !== file.size || hash.digest('hex') !== file.sha256) return false;
+  const r = await s3Call('PUT', target, {}, '', {
+    'x-amz-copy-source': s3Path(s3Conf(), key), 'x-amz-copy-source-if-match': etag
+  });
+  return r.status === 200 && r.body.includes('<CopyObjectResult') && !r.body.includes('<Error>');
+}
+
 /* ---------- загрузка кадров (владелец) ----------
    start: на каждый файл — ссылка на оригинал (крупный — частями) и на превью.
    done: собрать многочастный оригинал. */
@@ -482,7 +525,8 @@ async function doUpload(pid, req) {
   if (req.op === 'prepare') {
     const versions = await listVersions(pid);
     if ((versions[versions.length - 1] || '') !== req.base) return fail(409, 'Уже есть новая версия. Обновите страницу.');
-    return ok({ version: 'v' + Date.now() + '-' + crypto.randomBytes(8).toString('hex') });
+    const draft = Array.isArray(req.files) && req.files.length ? await findDraft(pid, req.base, req.files).catch(() => null) : null;
+    return ok({ version: 'v' + Date.now() + '-' + crypto.randomBytes(8).toString('hex'), draft });
   }
   if (req.op === 'publish') return writeProject(pid, () => publishVersion(pid, req));
   if (req.version) {
@@ -497,12 +541,16 @@ async function doUpload(pid, req) {
       const paths = photoKeys(pid, f.fid, req.version && { version: req.version, name: f.name });
       const size = +f.size || 0, key = paths.orig;
       const item = { fid: f.fid, preview: s3Presign('PUT', paths.preview, PUT_TTL) };
-      if (size <= UPLOAD_PART) item.put = s3Presign('PUT', key, PUT_TTL);
+      const partSize = req.version ? VERSION_PART : UPLOAD_PART;
+      if (req.version && VERSION_RE.test(req.draft) && req.draft < req.version && files.length === 1
+          && await copyDraftOriginal(pid, req.draft, f, key).catch(() => false)) {
+        item.reused = true;
+      } else if (size <= partSize) item.put = s3Presign('PUT', key, PUT_TTL);
       else {
         const uploadId = await s3StartMultipart(key, f.type);
-        const n = Math.ceil(size / UPLOAD_PART), parts = [];
+        const n = Math.ceil(size / partSize), parts = [];
         for (let k = 1; k <= n; k++) parts.push(s3Presign('PUT', key, PUT_TTL, { partNumber: String(k), uploadId }));
-        Object.assign(item, { uploadId, partSize: UPLOAD_PART, parts });
+        Object.assign(item, { uploadId, partSize, parts });
       }
       out.push(item);
     }

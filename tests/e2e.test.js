@@ -340,6 +340,50 @@ function serve(proxy) {
     ok(stateOf(pid).photos.length === 4 && stateOf(pid).photos[3].name === 'new.png'
       && await owner.evaluate((id) => ST.version === id && ST.versions.length === 1, vid), 'после импорта обычное перетаскивание пропускает дубль и добавляет новый кадр, без замены');
 
+    console.log('восстановление импорта версии');
+    const large = Buffer.concat([replaced, Buffer.alloc(9 * 1024 * 1024, 17)]);
+    const edits = [
+      { name: first.name, mimeType: 'image/png', buffer: large },
+      { name: 'IMG_0002.png', mimeType: 'image/png', buffer: replaced }
+    ];
+    let firstPart = 0, lastPart = 0, blocked = true, failures = 0;
+    const versionPuts = /\/versions\/v[^/]+\/o\//;
+    await owner.route(versionPuts, (route) => {
+      const req = route.request(), url = new URL(req.url());
+      if (req.method() !== 'PUT') return route.continue();
+      if (url.pathname.endsWith('IMG_0002.png') && blocked) { failures++; return route.abort('failed'); }
+      if (url.searchParams.get('partNumber') === '1') firstPart++;
+      if (url.searchParams.get('partNumber') === '2' && ++lastPart === 1) return route.abort('failed');
+      return route.continue();
+    });
+    async function importEdits() {
+      await owner.click('#stVersions [data-st=version]');
+      await owner.fill('#stVersionName', 'После обрыва');
+      await owner.setInputFiles('#stVersionInput', edits);
+      await owner.click('#stPublish');
+    }
+    await importEdits();
+    await owner.waitForSelector('#stResume');
+    ok(firstPart === 1 && lastPart === 2, 'при сбое повторена только оборванная часть');
+    ok(failures === 4 && /1 из 2/.test(await owner.innerText('#stImport')) && await owner.locator('#stVersions option').count() === 2,
+      'после неудачных повторов показан прогресс, неполной версии нет');
+    await owner.reload();
+    await owner.waitForSelector('#stVersions [data-st=version]');
+    await importEdits();
+    await owner.waitForSelector('#stResume');
+    ok(firstPart === 1 && lastPart === 2 && /1 из 2/.test(await owner.innerText('#stImport')), 'после перезапуска идентичный оригинал берётся из облака');
+    blocked = false;
+    await owner.click('#stResume');
+    await owner.waitForFunction(() => !ST.uploading && ST.versions.length === 2);
+    await waitSaved(owner);
+    const recovered = await owner.inputValue('#stVersions select');
+    ok(firstPart === 1 && lastPart === 2 && (await owner.textContent('#stVersions option:checked')).includes('Версия 3 · После обрыва')
+      && edits.every((f) => s3.objects.get('projects/' + pid + '/versions/' + recovered + '/o/' + f.name).equals(f.buffer)),
+      'продолжение добавляет недостающий кадр и открывает полную версию');
+    await owner.unroute(versionPuts);
+    await chooseVersion(owner, 1);
+    ok(await owner.inputValue('#stVersions select') === vid, 'после продолжения можно выбрать предыдущую версию');
+
     console.log('смена ссылки');
     await owner.click('.st-bar-right [data-st=links]');
     await owner.waitForSelector('.st-link[data-mode=download] [data-st=rotate]');
@@ -493,7 +537,7 @@ function serve(proxy) {
     const flaky = await newPage();
     const seen = {};
     let aborted = 0;
-    await flaky.context().route(/\/p\/[A-Za-z0-9_-]+\.jpg/, (route) => {
+    await flaky.context().route(/\/p\/[^/?]+\.jpg(?:\?|$)/, (route) => {
       const k = new URL(route.request().url()).pathname;
       if (!seen[k]) { seen[k] = 1; aborted++; return route.abort('failed'); }
       return route.continue();
